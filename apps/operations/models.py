@@ -67,6 +67,7 @@ class OperationEvent(TimestampedModel):
 class SchedulerState(models.Model):
     id = models.PositiveSmallIntegerField(primary_key=True,default=1,editable=False)
     start_date = models.DateField()
+    weekly_start_date = models.DateField(null=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

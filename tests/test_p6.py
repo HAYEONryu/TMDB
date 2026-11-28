@@ -39,7 +39,7 @@ from tests.test_p4 import Fixtures
 class P6Tests(Fixtures,TransactionTestCase):
     def setUp(self):
         self.prepare();self.customer=self.customers()[0];self.assignment=self.assign(self.customer)
-        self.now=datetime.combine(timezone.localdate(),time(23,5),KST)
+        self.now=datetime(2026,11,22,23,5,tzinfo=KST)
         clock=patch('django.utils.timezone.now',return_value=self.now);clock.start();self.addCleanup(clock.stop)
         self.client=login(self.employee)
         # Fix all fixture timestamps independent of the host's current clock.
@@ -125,12 +125,43 @@ class P6Tests(Fixtures,TransactionTestCase):
     def test_recall_boundaries_existing_values_and_completed_job_replay(self):
         c=self.customer;Customer.objects.filter(pk=c.pk).update(notes='가상 상담 보존',visit_at=self.now);callback=self.callback()
         rows=self.customers(5,offset=10)
-        for row,at,progress in [(rows[0],self.now.replace(hour=0,minute=0),False),(rows[1],cutoff_for(self.now.date()),False),(rows[2],cutoff_for(self.now.date())+timedelta(seconds=1),False),(rows[3],self.now-timedelta(days=1),False),(rows[4],self.now.replace(hour=10),True)]:self.assign(row,at=at,progress=progress)
+        cutoff = cutoff_for(self.now.date())
+        self.assign(rows[0], at=self.now.replace(hour=0, minute=0))
+        self.assign(rows[1], at=cutoff)
+        self.assign(rows[2], at=cutoff + timedelta(seconds=1))
+        self.assign(rows[3], self.other, at=self.now - timedelta(days=25))
+        self.assign(rows[4], at=self.now - timedelta(days=14), progress=True)
         other_site=self.customers(site=self.second,offset=30)[0];self.assign(other_site)
-        self.assertEqual(self.tick(),{'completed':1,'failed':0});job=ScheduledJobRun.objects.get();self.assertEqual(job.affected_count,3)
-        c.refresh_from_db();callback.refresh_from_db();self.assertEqual(c.notes,'가상 상담 보존');self.assertIsNone(c.current_assignment_id);self.assertEqual(callback.status,'PENDING');self.assertEqual(Assignment.objects.filter(end_reason='AUTO_RECALL').count(),3)
-        self.assertEqual(self.tick(),{'completed':0,'failed':0});self.assertEqual(OperationEvent.objects.filter(operation=JOB).count(),1)
-        for row in rows[2:]:row.refresh_from_db();self.assertIsNotNone(row.current_assignment_id)
+        self.assertEqual(self.tick(),{'completed':1,'failed':0});job=ScheduledJobRun.objects.get();self.assertEqual(job.affected_count,4)
+        c.refresh_from_db();callback.refresh_from_db();self.assertEqual(c.notes,'가상 상담 보존');self.assertIsNone(c.current_assignment_id);self.assertEqual(callback.status,'PENDING')
+        self.assertCountEqual(Assignment.objects.filter(end_reason='AUTO_RECALL').values_list('customer_id', flat=True), [c.pk, rows[0].pk, rows[1].pk, rows[3].pk])
+        self.assertEqual(self.tick(),{'completed':0,'failed':0});self.assertEqual(OperationEvent.objects.filter(operation=Assignment.EndReason.AUTO_RECALL).count(),1)
+        for row in (rows[2], rows[4], other_site):
+            row.refresh_from_db()
+            self.assertIsNotNone(row.current_assignment_id)
+
+    def test_weekly_cutover_skips_old_daily_jobs_and_waits_for_sunday_cutoff(self):
+        cutoff = cutoff_for(self.now.date())
+        saturday = cutoff - timedelta(days=1)
+        state = SchedulerState.objects.create(pk=1, start_date=saturday.date() - timedelta(days=28))
+        legacy = ScheduledJobRun.objects.create(
+            job_type='AUTO_RECALL', business_date=saturday.date(), cutoff=saturday,
+            target_site=self.site, target_site_id_snapshot=self.site.pk, status='FAILED',
+        )
+
+        self.assertEqual(self.tick(saturday), {'completed': 0, 'failed': 0})
+        self.assertEqual(self.tick(cutoff - timedelta(seconds=1)), {'completed': 0, 'failed': 0})
+        self.assertFalse(ScheduledJobRun.objects.filter(job_type=JOB).exists())
+        with self.assertRaisesMessage(ValueError, 'SCHEDULED_JOB_NOT_FOUND'):
+            self.tick(saturday, retry_date=saturday.date())
+
+        self.assertEqual(self.tick(cutoff.astimezone(utc_timezone.utc)), {'completed': 1, 'failed': 0})
+        self.assertEqual(ScheduledJobRun.objects.get(job_type=JOB).business_date, self.now.date())
+        self.assertEqual(self.tick(cutoff + timedelta(days=1)), {'completed': 0, 'failed': 0})
+        state.refresh_from_db()
+        legacy.refresh_from_db()
+        self.assertEqual(state.weekly_start_date, saturday.date())
+        self.assertEqual(legacy.attempt_count, 0)
 
     def test_failure_rollback_fixed_cutoff_site_and_retry_after_default_changes(self):
         from apps.assignments.services import end_locked
@@ -147,7 +178,7 @@ class P6Tests(Fixtures,TransactionTestCase):
         mutation=self.mutation(self.customer,'지연 회수 전 가상 저장');update_row(self.employee,mutation)
         with patch('apps.assignments.services.timezone.now',return_value=self.now+timedelta(minutes=1)):
             change_assignee(self.admin,second.pk,self.assignee_body(second));second.refresh_from_db();change_assignee(self.admin,second.pk,self.assignee_body(second,self.employee))
-        self.assertEqual(self.tick()['completed'],1);self.assertEqual(ScheduledJobRun.objects.get().affected_count,0)
+        self.assertEqual(self.tick(self.now + timedelta(days=1))['completed'],1);self.assertEqual(ScheduledJobRun.objects.get().affected_count,0)
         self.customer.refresh_from_db();second.refresh_from_db();self.assertIsNotNone(self.customer.current_assignment_id);self.assertIsNotNone(second.current_assignment_id)
 
     def test_default_changes_at_exact_cutoff_use_settings_version_order(self):
@@ -161,7 +192,7 @@ class P6Tests(Fixtures,TransactionTestCase):
         prepare_jobs(self.now);job=ScheduledJobRun.objects.get();first=claim(job.pk,now=self.now);self.assertIsNone(claim(job.pk,now=self.now+timedelta(seconds=10)))
         later=self.now+timedelta(seconds=121);second=claim(job.pk,now=later);self.assertNotEqual(first,second)
         with patch('apps.operations.scheduler.timezone.now',return_value=later):self.assertFalse(execute(job.pk,first));self.assertTrue(execute(job.pk,second))
-        self.assertEqual(Assignment.objects.filter(end_reason='AUTO_RECALL').count(),1);self.assertEqual(OperationEvent.objects.filter(operation=JOB).count(),1)
+        self.assertEqual(Assignment.objects.filter(end_reason='AUTO_RECALL').count(),1);self.assertEqual(OperationEvent.objects.filter(operation=Assignment.EndReason.AUTO_RECALL).count(),1)
 
     def test_attempt_limit_reaps_running_and_explicit_retry_keeps_attempt_history(self):
         prepare_jobs(self.now);job=ScheduledJobRun.objects.get();ScheduledJobRun.objects.filter(pk=job.pk).update(status='RUNNING',attempt_count=5,lease_expires_at=self.now-timedelta(seconds=1),lease_token=uuid4())
@@ -169,12 +200,17 @@ class P6Tests(Fixtures,TransactionTestCase):
         self.assertEqual(self.tick(retry_date=self.now.date())['completed'],1);job.refresh_from_db();self.assertEqual(job.attempt_count,6)
 
     def test_persisted_start_date_bounded_catchup_and_no_future_job(self):
-        start=self.now.date()-timedelta(days=3)
+        start = self.now.date() - timedelta(days=24)
         with override_settings(SCHEDULER_START_DATE=start.isoformat(),SCHEDULER_JOBS_PER_TICK=2):
             self.tick();self.assertEqual(ScheduledJobRun.objects.count(),2);self.assertEqual(SchedulerState.objects.get().start_date,start)
-            self.tick();self.assertEqual(ScheduledJobRun.objects.count(),4)
+            self.tick()
+            self.assertEqual(list(ScheduledJobRun.objects.order_by('business_date').values_list('business_date', flat=True)),
+                [self.now.date() - timedelta(weeks=weeks) for weeks in (3, 2, 1, 0)])
         with override_settings(SCHEDULER_START_DATE=''):
-            self.tick(self.now+timedelta(days=1,hours=-1));self.assertEqual(SchedulerState.objects.get().start_date,start);self.assertFalse(ScheduledJobRun.objects.filter(business_date=self.now.date()+timedelta(days=1)).exists())
+            next_sunday = cutoff_for(self.now.date() + timedelta(weeks=1))
+            self.assertEqual(self.tick(next_sunday - timedelta(seconds=1))['completed'], 0)
+            self.assertEqual(self.tick(next_sunday)['completed'], 1)
+            self.assertEqual(SchedulerState.objects.get().weekly_start_date, start)
 
     def test_missing_or_deleted_cutoff_site_completes_zero(self):
         prepare_jobs(self.now);job=ScheduledJobRun.objects.get()
@@ -204,7 +240,7 @@ class P6Tests(Fixtures,TransactionTestCase):
 
     def test_missing_default_history_is_failed_not_wrong_site_or_zero_success(self):
         DefaultSiteHistory.objects.all().delete();GlobalSettings.objects.filter(pk=1).update(updated_at=self.now)
-        self.assertEqual(self.tick()['failed'],1);job=ScheduledJobRun.objects.get();self.assertEqual((job.status,job.last_error_code,job.attempt_count),('FAILED','DEFAULT_HISTORY_MISSING',1));self.assertEqual(OperationEvent.objects.filter(operation=JOB).count(),0)
+        self.assertEqual(self.tick()['failed'],1);job=ScheduledJobRun.objects.get();self.assertEqual((job.status,job.last_error_code,job.attempt_count),('FAILED','DEFAULT_HISTORY_MISSING',1));self.assertFalse(OperationEvent.objects.filter(operation=Assignment.EndReason.AUTO_RECALL).exists())
 
     def test_command_failure_does_not_print_customer_or_exception_payload(self):
         output=io.StringIO()
@@ -249,20 +285,25 @@ class P6Tests(Fixtures,TransactionTestCase):
         self.assertEqual(code,'ASSIGNMENT_CHANGED');self.assertEqual(ConsultationRevision.objects.count(),0)
 
     def test_real_process_exits_after_claim_then_restart_recovers_without_duplicate(self):
-        yesterday=self.now.date()-timedelta(days=1);SchedulerState.objects.create(pk=1,start_date=yesterday)
-        Assignment.objects.filter(pk=self.assignment.pk).update(assigned_at=datetime.combine(yesterday,time(10),KST))
-        job=ScheduledJobRun.objects.create(job_type=JOB,business_date=yesterday,cutoff=cutoff_for(yesterday),target_site=self.site,target_site_id_snapshot=self.site.pk,status='FAILED')
+        real_now = datetime.now(KST)
+        today = real_now.date()
+        sunday = today - timedelta(days=(today.weekday() + 1) % 7)
+        if cutoff_for(sunday) > real_now:
+            sunday -= timedelta(weeks=1)
+        SchedulerState.objects.create(pk=1, start_date=sunday, weekly_start_date=sunday)
+        Assignment.objects.filter(pk=self.assignment.pk).update(assigned_at=datetime.combine(sunday,time(10),KST))
+        job=ScheduledJobRun.objects.create(job_type=JOB,business_date=sunday,cutoff=cutoff_for(sunday),target_site=self.site,target_site_id_snapshot=self.site.pk,status='FAILED')
         config=connection.settings_dict;environment=os.environ.copy()
         environment['DATABASE_URL']=f"postgresql://{quote(config['USER'],safe='')}:{quote(config['PASSWORD'],safe='')}@{config['HOST']}:{config['PORT']}/{quote(config['NAME'],safe='')}"
         command=[str(settings.BASE_DIR/'.venv/bin/python'),'manage.py']
         claim_code=f"from apps.operations.scheduler import claim;from uuid import UUID;import os;assert claim(UUID('{job.pk}'));os._exit(23)"
         crashed=subprocess.run([*command,'shell','-c',claim_code],cwd=settings.BASE_DIR,env=environment,capture_output=True,text=True,timeout=30)
-        self.assertEqual(crashed.returncode,23,crashed.stderr);job.refresh_from_db();self.assertEqual((job.status,job.attempt_count),('RUNNING',1));self.assertFalse(OperationEvent.objects.filter(operation=JOB).exists())
+        self.assertEqual(crashed.returncode,23,crashed.stderr);job.refresh_from_db();self.assertEqual((job.status,job.attempt_count),('RUNNING',1));self.assertFalse(OperationEvent.objects.filter(operation=Assignment.EndReason.AUTO_RECALL).exists())
         # Advance only the lease timestamp; do not wait two real minutes in the suite.
         ScheduledJobRun.objects.filter(pk=job.pk).update(lease_expires_at=datetime.now(utc_timezone.utc)-timedelta(seconds=1))
         for _ in range(2):
             restarted=subprocess.run([*command,'run_scheduler','--once'],cwd=settings.BASE_DIR,env=environment,capture_output=True,text=True,timeout=30)
             self.assertEqual(restarted.returncode,0,restarted.stderr)
-        job.refresh_from_db();self.assertEqual((job.status,job.attempt_count,job.affected_count),('COMPLETED',2,1));self.assertEqual(OperationEvent.objects.filter(operation=JOB).count(),1)
+        job.refresh_from_db();self.assertEqual((job.status,job.attempt_count,job.affected_count),('COMPLETED',2,1));self.assertEqual(OperationEvent.objects.filter(operation=Assignment.EndReason.AUTO_RECALL).count(),1)
         evidence={'claim_process_exit_code':23,'state_after_exit':'RUNNING','final_state':job.status,'attempt_count':job.attempt_count,'affected_count':job.affected_count,'completion_events':1,'restart_processes':2,'test_database_only':True}
         Path(artifact_path('p6-process-restart.json')).write_text(json.dumps(evidence,ensure_ascii=False,indent=2),encoding='utf-8')

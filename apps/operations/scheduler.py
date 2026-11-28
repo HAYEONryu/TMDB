@@ -1,4 +1,4 @@
-"""DB-backed KST recall. Claims survive crashes; execution and completion commit together."""
+"""DB-backed Sunday recall in KST. Execution and completion commit together."""
 from datetime import date,datetime,time,timedelta
 from uuid import uuid4
 from django.conf import settings
@@ -9,13 +9,13 @@ from apps.accounts.models import User
 from apps.assignments.models import Assignment
 from apps.assignments.services import end_locked
 from apps.common.transactions import business_write,retry_transient_write
-from apps.customers.models import Customer
-from apps.customers.queries import KST
+from apps.customers.cohorts import KST, current_customers
 from apps.operations.models import SchedulerState,ScheduledJobRun,OperationEvent
 from apps.sites.models import Site,DefaultSiteHistory
 from apps.sites.services import locked_settings
 
-JOB='AUTO_RECALL'
+JOB = 'WEEKLY_AUTO_RECALL'
+WEEK = timedelta(days=7)
 
 
 def cutoff_for(day):return datetime.combine(day,time(23),KST)
@@ -33,27 +33,37 @@ def cutoff_site(cutoff,global_settings):
 
 @retry_transient_write
 def prepare_jobs(now=None):
-    now=now or timezone.now();today=timezone.localdate(now,KST)
-    last=today if now>=cutoff_for(today) else today-timedelta(days=1)
+    now = now or timezone.now()
+    today = timezone.localdate(now, KST)
+    last = today - timedelta(days=(today.weekday() + 1) % 7)
+    if now < cutoff_for(last):
+        last -= WEEK
     with business_write():
         config=locked_settings()
-        ScheduledJobRun.objects.filter(job_type=JOB,status='RUNNING',attempt_count__gte=settings.SCHEDULER_MAX_ATTEMPTS).filter(Q(lease_expires_at__lte=now)|Q(lease_expires_at=None)).update(status='FAILED',lease_expires_at=None,last_error_code='LEASE_TIMEOUT',next_retry_at=None)
+        jobs = ScheduledJobRun.objects.filter(job_type=JOB)
+        jobs.filter(status='RUNNING',attempt_count__gte=settings.SCHEDULER_MAX_ATTEMPTS).filter(Q(lease_expires_at__lte=now)|Q(lease_expires_at=None)).update(status='FAILED',lease_expires_at=None,last_error_code='LEASE_TIMEOUT',next_retry_at=None)
         state=SchedulerState.objects.select_for_update().filter(pk=1).first()
         if not state:
             start=date.fromisoformat(settings.SCHEDULER_START_DATE) if settings.SCHEDULER_START_DATE else today
             if start>today:raise ValueError('SCHEDULER_START_DATE_FUTURE')
-            state=SchedulerState.objects.create(pk=1,start_date=start)
-        completed_or_present=set(ScheduledJobRun.objects.filter(job_type=JOB,business_date__gte=state.start_date,business_date__lte=last).values_list('business_date',flat=True))
-        day=state.start_date;created=0
+            state = SchedulerState.objects.create(pk=1, start_date=start, weekly_start_date=start)
+        elif state.weekly_start_date is None:
+            # Start the weekly schedule at cutover without backfilling the daily era.
+            state.weekly_start_date = today
+            state.save(update_fields=['weekly_start_date'])
+        start = state.weekly_start_date
+        day = start + timedelta(days=6 - start.weekday())
+        existing_dates = set(jobs.filter(business_date__range=(day, last)).values_list('business_date', flat=True))
+        created = 0
         while day<=last and created<settings.SCHEDULER_JOBS_PER_TICK:
-            if day not in completed_or_present:
+            if day not in existing_dates:
                 cutoff=cutoff_for(day)
                 try:target=cutoff_site(cutoff,config);code='NOT_STARTED'
                 except ValueError:target=None;code='DEFAULT_HISTORY_MISSING'
                 ScheduledJobRun.objects.create(job_type=JOB,business_date=day,cutoff=cutoff,target_site_id=target if Site.objects.filter(pk=target).exists() else None,
                     target_site_id_snapshot=target,status='FAILED',last_error_code=code,next_retry_at=now)
                 created+=1
-            day+=timedelta(days=1)
+            day += WEEK
     return created
 
 
@@ -62,7 +72,7 @@ def claim(job_id,*,now=None,force=False):
     now=now or timezone.now()
     with business_write():
         job=ScheduledJobRun.objects.select_for_update().get(pk=job_id)
-        if job.status=='COMPLETED' or job.cutoff>now:return None
+        if job.job_type != JOB or job.status=='COMPLETED' or job.cutoff>now:return None
         if job.status=='RUNNING' and job.lease_expires_at and job.lease_expires_at>now:return None
         if not force and (job.attempt_count>=settings.SCHEDULER_MAX_ATTEMPTS or job.next_retry_at and job.next_retry_at>now):return None
         if job.last_error_code=='DEFAULT_HISTORY_MISSING':
@@ -81,20 +91,21 @@ class LeaseLost(Exception):pass
 def execute(job_id,token):
     with business_write():
         job=ScheduledJobRun.objects.select_for_update().get(pk=job_id);now=timezone.now()
-        if job.status!='RUNNING' or job.lease_token!=token or not job.lease_expires_at or job.lease_expires_at<=now:return False
+        if job.job_type != JOB or job.status!='RUNNING' or job.lease_token!=token or not job.lease_expires_at or job.lease_expires_at<=now:return False
         with connection.cursor() as cursor:cursor.execute("SELECT set_config('statement_timeout', %s, true)",[str(settings.SCHEDULER_STATEMENT_TIMEOUT_MS)])
-        start=datetime.combine(job.business_date,time.min,KST)
-        def eligible():return Customer.objects.filter(site_id=job.target_site_id_snapshot,deleted_at=None,current_assignment__ended_at=None,current_assignment__isnull=False,
-            current_assignment__assigned_at__gte=start,current_assignment__assigned_at__lte=job.cutoff,current_assignment__first_activity_at=None)
         # This small installation already serializes domain writes. Lock the small
         # user ID set in order, avoiding a costly DISTINCT customer/assignment join.
         list(User.objects.select_for_update().only('pk').order_by('pk'))
         locked_settings()
         site=Site.objects.select_for_update().filter(pk=job.target_site_id_snapshot).first()
-        customers=list(eligible().select_for_update(of=('self',)).order_by('pk')) if site else []
+        customers = []
+        if site:
+            customers = list(current_customers(site.pk, job.cutoff).filter(
+                current_assignment__first_activity_at__isnull=True,
+            ).select_for_update(of=('self',)).order_by('pk'))
         assignments=list(Assignment.objects.select_for_update().filter(pk__in=[c.current_assignment_id for c in customers]).order_by('pk'))
         end_locked(customers,assignments,None,Assignment.EndReason.AUTO_RECALL,now)
-        OperationEvent.objects.create(actor=None,operation=JOB,occurred_at=now,affected_count=len(customers))
+        OperationEvent.objects.create(actor=None,operation=Assignment.EndReason.AUTO_RECALL,occurred_at=now,affected_count=len(customers))
         if timezone.now()>=job.lease_expires_at:raise LeaseLost()
         job.status='COMPLETED';job.completed_at=timezone.now();job.affected_count=len(customers);job.lease_expires_at=None;job.last_error_code='';job.save()
         return True

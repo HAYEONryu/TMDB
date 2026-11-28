@@ -252,9 +252,10 @@
   },
   {
     "id": "18.5-01",
-    "criterion": "오늘 23시 이전 현재 배정·미진행·기본 현장 DB만 자동 회수한다.",
+    "criterion": "매주 일요일 23시(한국 시간)를 기준으로 기본 현장의 현재 미진행 배정을 배정일과 관계없이 자동 회수한다.",
     "tests": [
-      "tests.test_p6.P6Tests.test_recall_boundaries_existing_values_and_completed_job_replay"
+      "tests.test_p6.P6Tests.test_recall_boundaries_existing_values_and_completed_job_replay",
+      "tests.test_p6.P6Tests.test_weekly_cutover_skips_old_daily_jobs_and_waits_for_sunday_cutoff"
     ]
   },
   {
@@ -282,7 +283,7 @@
   },
   {
     "id": "18.5-05",
-    "criterion": "과거 배정·다른 현장·23시 이후 새 배정은 회수하지 않는다.",
+    "criterion": "다른 현장·일요일 23시 이후 새 배정은 해당 주 회수 대상에서 제외한다.",
     "tests": [
       "tests.test_p6.P6Tests.test_recall_boundaries_existing_values_and_completed_job_replay",
       "tests.test_p6.P6Tests.test_delayed_job_does_not_undo_saved_activity_or_new_assignment"

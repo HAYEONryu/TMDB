@@ -1,12 +1,11 @@
 from scripts.verification_evidence import artifact_path
 import json,resource,time
 from contextlib import contextmanager
-from datetime import datetime,timedelta,time as day_time
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 from django.conf import settings
 from django.test import TransactionTestCase,override_settings
-from django.utils import timezone
 from django.db import connection
 from apps.assignments.models import Assignment
 from apps.customers.models import Customer
@@ -14,6 +13,7 @@ from apps.customers.queries import KST
 from apps.operations.scheduler import run_jobs
 from apps.operations.models import ScheduledJobRun
 from apps.common.transactions import business_write
+from apps.sites.models import DefaultSiteHistory
 from tests.helpers import TEST_HASHERS
 from tests.test_p4 import Fixtures
 
@@ -21,8 +21,9 @@ from tests.test_p4 import Fixtures
 @override_settings(PASSWORD_HASHERS=TEST_HASHERS,SCHEDULER_START_DATE='')
 class SchedulerPerformanceTests(Fixtures,TransactionTestCase):
     def test_10000_automatic_recall_actual_postgresql(self):
-        self.prepare();rows=self.customers(10000);now=datetime.combine(timezone.localdate(),day_time(23,5),KST)
-        assignments=[Assignment(customer=row,employee=self.employee,assigned_by=self.admin,assigned_at=now.replace(hour=10)) for row in rows]
+        self.prepare();rows=self.customers(10000);now=datetime(2026,11,22,23,5,tzinfo=KST)
+        DefaultSiteHistory.objects.update(changed_at=now.replace(hour=12))
+        assignments=[Assignment(customer=row,employee=self.employee,assigned_by=self.admin,assigned_at=now-timedelta(days=index % 28 + 1)) for index,row in enumerate(rows)]
         Assignment.objects.bulk_create(assignments,batch_size=500)
         for row,assignment in zip(rows,assignments):row.current_assignment=assignment
         Customer.objects.bulk_update(rows,['current_assignment'],batch_size=500)

@@ -10,11 +10,11 @@ from apps.ai_assistant.worker import reap
 
 
 class Command(BaseCommand):
-    help = "60초마다 KST 23시/누락 자동 회수와 만료 업로드·요청 결과를 정리합니다."
+    help = "60초마다 일요일 23시(KST) 자동 회수 작업과 만료 업로드·요청 결과를 확인합니다."
 
     def add_arguments(self, parser):
         parser.add_argument("--once", action="store_true")
-        parser.add_argument("--retry-date",type=date.fromisoformat,help="해당 날짜 기존 작업을 자동 시도 상한과 관계없이 한 번 재시도합니다. --once 필수")
+        parser.add_argument("--retry-date",type=date.fromisoformat,help="해당 일요일의 자동 회수 작업을 자동 시도 상한과 관계없이 한 번 재시도합니다. --once 필수")
 
     def handle(self, *args, **options):
         if options['retry_date'] and not options['once']:raise CommandError('--retry-date는 --once와 함께 사용해 주세요.')

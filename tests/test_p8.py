@@ -1,7 +1,7 @@
 """Basic-work integration under AI failures; all input is fictitious."""
 import io
 import tempfile
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -144,7 +144,7 @@ class P8IntegrationTests(Fixtures, TransactionTestCase):
     @override_settings(SCHEDULER_START_DATE="")
     def test_saved_revert_and_admin_housing_edit_survive_recall_but_noop_does_not(self):
         from apps.operations.scheduler import run_jobs
-        now = datetime.combine(timezone.localdate(), time(23, 5), KST)
+        now = datetime(2026, 11, 22, 23, 5, tzinfo=KST)
         rows = self.customers(3)
         for customer in rows: self.assign(customer, at=now.replace(hour=10))
         DefaultSiteHistory.objects.update(changed_at=now.replace(hour=12))

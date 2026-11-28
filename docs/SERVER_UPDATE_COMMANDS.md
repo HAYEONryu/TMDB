@@ -12,6 +12,8 @@
 
 현재 필요한 고객 migration은 `0004_customer_selection_options`, 상담 migration은 `0003_performancetracking_customeractivity`까지다. 새 상담 migration은 직원의 통화·실제 방문 기록과 도입 시점을 추가한다. 아래 전체 앱 migration 명령은 미적용 변경만 적용한다. **DB 변경 전에는 현재 DB의 새 백업과 별도 DB 복구 확인을 완료한다.** [백업·복구 방법](OPERATIONS.md#암호화-백업)을 따른다.
 
+주간 자동 회수에는 `operations.0003_schedulerstate_weekly_start_date`가 필요하다. 아래 절차로 migration을 적용한 후 갱신된 스케줄러를 시작하면, 그날부터 일요일 23시(한국 시간) 일정을 계산한다. 이전 일일 작업 기록은 이력으로 남는다.
+
 기존 `.env`·`.env.ai`·`compose.server.yaml`을 그대로 사용하며 PostgreSQL 컨테이너와 데이터 볼륨은 유지한다. 서버의 Docker·Compose와 PostgreSQL 서비스가 준비된 상태에서 실행한다. 호스트의 Python이나 `.venv`는 사용하지 않는다.
 
 ## HTTPS 적용 서버의 반영 명령
@@ -32,13 +34,13 @@ bash scripts/compose_https.sh run --rm --no-deps web python manage.py migrate --
 cd /root/TMDB &&
 bash scripts/compose_https.sh --profile ai stop web scheduler ai_worker &&
 bash scripts/compose_https.sh run --rm --no-deps web python manage.py migrate --noinput &&
-bash scripts/compose_https.sh run --rm --no-deps web python manage.py showmigrations customers consultations &&
+bash scripts/compose_https.sh run --rm --no-deps web python manage.py showmigrations customers consultations operations &&
 bash scripts/compose_https.sh up -d --no-deps --no-build --force-recreate web scheduler &&
 bash scripts/compose_https.sh up -d --no-deps proxy &&
 bash scripts/compose_https.sh ps
 ```
 
-고객 migration 네 개와 상담 migration 세 개가 모두 `[X]`이고 웹 health가 `healthy`인지 확인한다. `https://165.140.21.197`로 접속해 아래 브라우저 확인 항목과 상담 저장을 확인한다. 인증서·외부 접속 확인은 [HTTPS 안내](HTTPS_IP_SETUP.md#4-확인)를 따른다.
+고객·상담·운영 migration이 모두 `[X]`이고 웹 health가 `healthy`인지 확인한다. `https://165.140.21.197`로 접속해 아래 브라우저 확인 항목과 상담 저장을 확인한다. 인증서·외부 접속 확인은 [HTTPS 안내](HTTPS_IP_SETUP.md#4-확인)를 따른다.
 
 ## 1. HTTP 서버: 최신 코드·이미지 준비와 적용 계획 확인
 
@@ -54,7 +56,7 @@ docker compose -f compose.yaml -f compose.server.yaml run --rm --no-deps web pyt
 
 `TM_SERVER_SECRET`·`TM_DB_PASSWORD`의 셸 덮어쓰기만 해제하고 보호된 `.env`의 기존 값을 사용한다. 키나 DB 비밀번호를 새로 만들거나 출력하지 않는다. AI 작업자 이미지를 빌드해도 AI 호출이나 작업자 실행은 발생하지 않는다.
 
-계획에 고객 `0004_customer_selection_options`와 상담 `0003_performancetracking_customeractivity`까지 필요한 변경이 표시되는지 확인한다. 이미 적용한 서버는 `No planned migration operations.`가 표시될 수 있다. 오류·연결 실패·예상하지 않은 역방향 migration이 표시되면 다음 단계로 진행하지 말고 원인을 확인한다.
+계획에 고객 `0004_customer_selection_options`, 상담 `0003_performancetracking_customeractivity`, 운영 `0003_schedulerstate_weekly_start_date`까지 필요한 변경이 표시되는지 확인한다. 이미 적용한 서버는 `No planned migration operations.`가 표시될 수 있다. 오류·연결 실패·예상하지 않은 역방향 migration이 표시되면 다음 단계로 진행하지 말고 원인을 확인한다.
 
 ## 2. HTTP 서버: 쓰기 중단·DB 적용·웹과 스케줄러 재시작
 
@@ -65,12 +67,12 @@ cd /root/TMDB &&
 unset TM_SERVER_SECRET TM_DB_PASSWORD &&
 docker compose -f compose.yaml -f compose.server.yaml --profile ai stop web scheduler ai_worker &&
 docker compose -f compose.yaml -f compose.server.yaml run --rm --no-deps web python manage.py migrate --noinput &&
-docker compose -f compose.yaml -f compose.server.yaml run --rm --no-deps web python manage.py showmigrations customers consultations &&
+docker compose -f compose.yaml -f compose.server.yaml run --rm --no-deps web python manage.py showmigrations customers consultations operations &&
 docker compose -f compose.yaml -f compose.server.yaml up -d --no-deps --no-build --force-recreate web scheduler &&
 docker compose -f compose.yaml -f compose.server.yaml ps
 ```
 
-고객·상담 migration 결과에 다음 항목이 모두 `[X]`로 표시돼야 한다.
+고객·상담·운영 migration 결과에 다음 항목이 모두 `[X]`로 표시돼야 한다.
 
 ```text
 [X] 0001_initial
@@ -82,6 +84,11 @@ consultations
 [X] 0001_initial
 [X] 0002_consultationrevision_source_ai_result
 [X] 0003_performancetracking_customeractivity
+
+operations
+[X] 0001_initial
+[X] 0002_scheduledjobrun_lease_token_and_more
+[X] 0003_schedulerstate_weekly_start_date
 ```
 
 이미 적용된 경우 `No migrations to apply.`는 정상이다. 마지막 `ps`에서 웹·스케줄러·PostgreSQL 실행 상태를 확인한다. 웹·PostgreSQL의 health가 `starting`이면 잠시 후 아래 상태 확인을 다시 실행해 `healthy`인지 확인한다. 스케줄러에는 현재 Compose에서 별도 health check가 없으므로 실행 상태를 확인한다.

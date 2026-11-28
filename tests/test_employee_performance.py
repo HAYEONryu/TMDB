@@ -140,17 +140,18 @@ class EmployeePerformanceTests(Fixtures, TransactionTestCase):
         self.assertEqual((data['today']['attempts'],data['today']['connected']),(2,1))
         self.b.refresh_from_db();self.assertIsNotNone(self.b.current_assignment_id)
 
+    @override_settings(SCHEDULER_START_DATE='')
     def test_automatic_recall_end_reason_excludes_legacy_prospect_record(self):
         # A legacy revision may exist without the current first_activity marker.
         # Do not change the scheduler's existing unprogressed-only eligibility.
         self.revision();self.record(connection='CONNECTED')
         self.assertEqual(self.day(self.report(),'2026-11-17')['prospect_count'],1)
         assignment=self.a.current_assignment
-        self.now=self.now.replace(hour=23,minute=1);self.client=login(self.employee)
+        self.now=datetime(2026,11,22,23,1,tzinfo=KST);self.client=login(self.employee)
         run_jobs(now=self.now)
         assignment.refresh_from_db();self.assertEqual(assignment.end_reason,Assignment.EndReason.AUTO_RECALL)
         data=self.report();self.assertEqual(self.day(data,'2026-11-17')['prospect_count'],0)
-        self.assertEqual(data['today']['attempts'],1)
+        self.assertEqual(self.day(data,'2026-11-17')['call_count'],1)
 
     def test_unlinked_legacy_assignment_is_not_inferred_from_current_owner(self):
         revision=self.revision();revision.assignment=None;revision.save(update_fields=['assignment'])
