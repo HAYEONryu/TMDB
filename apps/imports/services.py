@@ -1,4 +1,6 @@
+from collections import defaultdict
 from datetime import timedelta
+from itertools import batched
 import logging
 import re
 from django.conf import settings
@@ -24,6 +26,8 @@ from apps.sites.services import locked_actor
 OPERATION = "IMPORT_COMMIT"
 TTL = timedelta(hours=settings.IMPORT_TTL_HOURS)
 METADATA_RETENTION = timedelta(days=7)
+ROW_CHUNK_SIZE = 2_000
+INSERT_BATCH_SIZE = 500
 logger = logging.getLogger(__name__)
 
 
@@ -66,25 +70,39 @@ def validate_upload(actor, site_id, upload):
     return store_validation(actor, site_id, results, candidates)
 
 
+def existing_phones(candidates):
+    return set(Customer.objects.filter(
+        deleted_at=None, phone_normalized__in=[values["phone_normalized"] for _, values in candidates],
+    ).values_list("phone_normalized", flat=True))
+
+
 @retry_transient_write
 def store_validation(actor, site_id, results, candidates):
     with business_write():
         actor = locked_actor(actor, admin=True)
         site = site_lock(site_id)
-        existing = set(Customer.objects.filter(deleted_at=None,phone_normalized__in=[values["phone_normalized"] for _,values in candidates]).values_list("phone_normalized",flat=True))
-        good = []
-        by_row = {row["row_number"]:row.copy() for row in results}
-        for number, values in candidates:
-            if values["phone_normalized"] in existing:
-                by_row[number].update(success=False,error_code="DUPLICATE_PHONE",reason="전체 현장의 휴지통 제외 고객 중 같은 연락처가 있어 등록에서 제외합니다.")
-            else:
-                good.append((number,values))
-        rows = list(by_row.values())
+        duplicates = set()
+        for chunk in batched(candidates, ROW_CHUNK_SIZE):
+            existing = existing_phones(chunk)
+            duplicates.update(number for number, values in chunk if values["phone_normalized"] in existing)
+        rows = [
+            dict(row, success=False, error_code="DUPLICATE_PHONE",
+                 reason="전체 현장의 휴지통 제외 고객 중 같은 연락처가 있어 등록에서 제외합니다.")
+            if row["row_number"] in duplicates else row
+            for row in results
+        ]
         summary = counts_for(rows)
         batch = ImportBatch.objects.create(site=site,created_by=actor,expires_at=timezone.now()+TTL,
             total_count=summary["total"],success_count=0,failure_count=summary["total"]-summary["ready"],validation_summary=summary)
-        ImportCandidate.objects.bulk_create([ImportCandidate(batch=batch,row_number=number,normalized_values=values) for number,values in good],batch_size=500)
-        ImportRowResult.objects.bulk_create([ImportRowResult(batch=batch,**row) for row in rows],batch_size=500)
+        eligible = ((number, values) for number, values in candidates if number not in duplicates)
+        for chunk in batched(eligible, ROW_CHUNK_SIZE):
+            ImportCandidate.objects.bulk_create([
+                ImportCandidate(batch=batch, row_number=number, normalized_values=values) for number, values in chunk
+            ], batch_size=INSERT_BATCH_SIZE)
+        for chunk in batched(rows, ROW_CHUNK_SIZE):
+            ImportRowResult.objects.bulk_create([
+                ImportRowResult(batch=batch, **row) for row in chunk
+            ], batch_size=INSERT_BATCH_SIZE)
     return batch
 
 
@@ -154,6 +172,40 @@ def expire_batch(batch):
     batch.row_results.all().delete()
 
 
+def commit_chunk(actor, site, batch, candidates, now):
+    existing = existing_phones(candidates)
+    customers, callbacks, revisions = [], [], []
+    failures = defaultdict(list)
+    for number, normalized_values in candidates:
+        choice_error = invalid_import_choice(normalized_values)
+        if choice_error:
+            failures["INVALID_ROW", choice_error].append(number)
+            continue
+        if normalized_values["phone_normalized"] in existing:
+            failures["DUPLICATE_PHONE", "검증 후 전체 현장의 휴지통 제외 고객 중 같은 연락처가 등록·복구되었습니다. 기존 상담정보는 변경하지 않았습니다."].append(number)
+            continue
+        values = normalized_values.copy()
+        callback_value = values.pop("callback_due_at")
+        if values["visit_at"]:
+            values["visit_at"] = parse_datetime(values["visit_at"])
+        customer = Customer(site=site, import_batch=batch, **values)
+        customers.append(customer)
+        callback = Callback(customer=customer, due_at=parse_datetime(callback_value), created_by=actor,
+                            updated_by=actor) if callback_value else None
+        if callback:
+            callbacks.append(callback)
+        after_values = snapshot(customer, callback)
+        revisions.append(ConsultationRevision(customer=customer, assignment=None, actor=actor, saved_at=now,
+            customer_version=1, source="IMPORT", changed_fields=list(after_values), before_values={},
+            after_values=after_values, notes=customer.notes))
+    Customer.objects.bulk_create(customers, batch_size=INSERT_BATCH_SIZE)
+    Callback.objects.bulk_create(callbacks, batch_size=INSERT_BATCH_SIZE)
+    ConsultationRevision.objects.bulk_create(revisions, batch_size=INSERT_BATCH_SIZE)
+    for (code, reason), row_numbers in failures.items():
+        batch.row_results.filter(row_number__in=row_numbers).update(success=False, error_code=code, reason=reason)
+    return len(customers)
+
+
 @retry_transient_write
 def commit_once(actor,batch_id,site_id,key,body_hash):
     with business_write():
@@ -169,41 +221,17 @@ def commit_once(actor,batch_id,site_id,key,body_hash):
             return {"error":{"code":"IMPORT_EXPIRED","message":"검증 결과가 만료되었습니다. 파일을 다시 업로드해 주세요."}},409
         if batch.status=="COMMITTED":return save_receipt(actor,batch,key,body_hash,completed_result(batch))
         if batch.status=="FAILED":reject("IMPORT_FAILED","확정에 실패한 업로드입니다. 파일을 다시 업로드해 주세요.")
-        candidates=list(batch.candidates.order_by("row_number"))
-        existing=set(Customer.objects.filter(deleted_at=None,phone_normalized__in=[row.normalized_values["phone_normalized"] for row in candidates]).values_list("phone_normalized",flat=True))
-        customers,callbacks,revisions,changed_results=[],[],[],[]
-        result_rows={row.row_number:row for row in batch.row_results.filter(success=True)}
         now=timezone.now()
-        for candidate in candidates:
-            values=candidate.normalized_values.copy()
-            row=result_rows[candidate.row_number]
-            choice_error=invalid_import_choice(values)
-            if choice_error:
-                row.success=False;row.error_code='INVALID_ROW';row.reason=choice_error
-                changed_results.append(row)
-                continue
-            if values["phone_normalized"] in existing:
-                row.success=False;row.error_code="DUPLICATE_PHONE";row.reason="검증 후 전체 현장의 휴지통 제외 고객 중 같은 연락처가 등록·복구되었습니다. 기존 상담정보는 변경하지 않았습니다."
-                changed_results.append(row)
-                continue
-            callback_value=values.pop("callback_due_at")
-            if values["visit_at"]:values["visit_at"]=parse_datetime(values["visit_at"])
-            customer=Customer(site=site,import_batch=batch,**values)
-            customers.append(customer)
-            callback=Callback(customer=customer,due_at=parse_datetime(callback_value),created_by=actor,updated_by=actor) if callback_value else None
-            if callback:callbacks.append(callback)
-            revisions.append(ConsultationRevision(customer=customer,assignment=None,actor=actor,saved_at=now,
-                customer_version=1,source="IMPORT",changed_fields=list(snapshot(customer,callback)),before_values={},
-                after_values=snapshot(customer,callback),notes=customer.notes))
-        Customer.objects.bulk_create(customers,batch_size=500)
-        Callback.objects.bulk_create(callbacks,batch_size=500)
-        ConsultationRevision.objects.bulk_create(revisions,batch_size=500)
-        if changed_results:ImportRowResult.objects.bulk_update(changed_results,["success","error_code","reason"],batch_size=500)
+        candidates = batch.candidates.order_by("row_number").values_list("row_number", "normalized_values")
+        # Keep all chunks and the receipt in one transaction, including retries.
+        success_count = 0
+        for chunk in batched(candidates.iterator(chunk_size=ROW_CHUNK_SIZE), ROW_CHUNK_SIZE):
+            success_count += commit_chunk(actor, site, batch, chunk, now)
         batch.status="COMMITTED";batch.committed_at=now;batch.committed_by=actor
-        batch.success_count=len(customers);batch.failure_count=batch.total_count-len(customers)
+        batch.success_count=success_count;batch.failure_count=batch.total_count-success_count
         batch.save(update_fields=["status","committed_at","committed_by","success_count","failure_count","updated_at"])
         batch.candidates.all().delete()
-        OperationEvent.objects.create(actor=actor,operation="IMPORT_COMMITTED",occurred_at=now,affected_count=len(customers))
+        OperationEvent.objects.create(actor=actor,operation="IMPORT_COMMITTED",occurred_at=now,affected_count=success_count)
         return save_receipt(actor,batch,key,body_hash,completed_result(batch))
 
 
@@ -247,7 +275,7 @@ def commit_upload(actor,batch_id,body):
 def cleanup_imports(*, now=None, limit=50):
     now=now or timezone.now()
     with business_write():
-        # EXISTS avoids the candidate × result join (up to 100M rows per batch).
+        # EXISTS avoids multiplying candidate rows by result rows.
         eligible=ImportBatch.objects.filter(expires_at__lte=now).annotate(
             has_candidates=Exists(ImportCandidate.objects.filter(batch_id=OuterRef("pk"))),
             has_results=Exists(ImportRowResult.objects.filter(batch_id=OuterRef("pk")))).filter(

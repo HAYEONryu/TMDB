@@ -82,7 +82,7 @@ def template_bytes():
         validation.promptTitle, validation.prompt = title, instruction
         validation.showInputMessage = True
         sheet.add_data_validation(validation)
-        validation.add(f"{column}2:{column}10001")
+        validation.add(f"{column}2:{column}{settings.IMPORT_MAX_ROWS + 1}")
     output = BytesIO()
     book.save(output)
     book.close()
@@ -249,7 +249,7 @@ def parse_upload(upload):
             if row_number not in extra and all(blank(cell.value) for cell in cells):
                 continue
             if len(results) >= settings.IMPORT_MAX_ROWS:
-                file_error("TOO_MANY_ROWS", "빈 행을 제외한 데이터는 10,000행까지 가능합니다.")
+                file_error("TOO_MANY_ROWS", f"빈 행을 제외한 데이터는 {settings.IMPORT_MAX_ROWS:,}행까지 가능합니다.")
             padded = list(cells)
             # EmptyCell objects keep the same interface as real cells.
             if len(padded) < 9:

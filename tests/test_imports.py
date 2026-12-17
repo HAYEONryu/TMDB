@@ -105,6 +105,7 @@ class ImportTests(Fixtures,TestCase):
             self.assertLessEqual(len(validation.prompt),255)
             self.assertEqual(validation.prompt,instruction)
             self.assertIn(f"{cell.column_letter}2",validation.sqref)
+            self.assertIn(f"{cell.column_letter}100001",validation.sqref)
         self.assertEqual([item.type for item in validations],["custom","custom","custom","list","custom","custom"])
         self.assertIn("선택",sheet["A1"].value)
         self.assertIn("필수",sheet["B1"].value)
@@ -250,7 +251,16 @@ class ImportTests(Fixtures,TestCase):
     def test_fatal_database_failure_rolls_back_everything_then_records_terminal_failed(self):
         batch=self.validate([row(**{"7":"2026-11-05 12:00","6":"가짜 원문"}),row("가상2","01090000002")])
         key=self.body()
-        with patch("apps.imports.services.ConsultationRevision.objects.bulk_create",side_effect=IntegrityError("가짜 오류에 포함된 가짜 원문")):
+        create_revisions = ConsultationRevision.objects.bulk_create
+
+        def insert_then_fail(revisions, **options):
+            if insert.call_count == 1:
+                return create_revisions(revisions, **options)
+            raise IntegrityError("가짜 오류에 포함된 가짜 원문")
+
+        with patch("apps.imports.services.ROW_CHUNK_SIZE", 1), patch(
+            "apps.imports.services.ConsultationRevision.objects.bulk_create", side_effect=insert_then_fail,
+        ) as insert:
             result,status=commit_upload(self.admin,batch.pk,key)
         self.assertEqual((status,result["status"]),(500,"FAILED"))
         for model in [Customer,Callback,ConsultationRevision]:self.assertEqual(model.objects.count(),0)
@@ -339,8 +349,10 @@ class ImportTests(Fixtures,TestCase):
             response=self.client.post("/api/imports/validate",{"site_id":self.site.pk,"file":uploaded(workbook([row()]))})
             self.assertEqual(response.status_code,413)
         with override_settings(IMPORT_MAX_ROWS=2):
+            self.assertEqual(self.validate([row(), [], row("가상2", "01090000002")]).total_count, 2)
             with self.assertRaises(AccessError) as caught:self.validate([row(),[],row("가상2","01090000002"),row("가상3","01090000003")])
             self.assertEqual(caught.exception.code,"TOO_MANY_ROWS")
+            self.assertIn("2행", caught.exception.message)
 
     def test_xml_entities_sparse_bounds_and_far_extra_column_cannot_bypass_checks(self):
         data=workbook([row()])

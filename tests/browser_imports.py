@@ -70,6 +70,7 @@ class ImportBrowserTests(Fixtures,StaticLiveServerTestCase):
         page.get_by_role("link",name="DB 관리",exact=True).click()
         page.get_by_role("link",name="엑셀 업로드",exact=True).click()
         expect(page.get_by_role("heading",name="엑셀 업로드",exact=True)).to_be_visible()
+        expect(page.locator("#imports")).to_contain_text("빈 행 제외 100,000행")
         with page.expect_download() as event:page.get_by_role("link",name="엑셀 양식 다운로드",exact=True).click()
         download=event.value;target=self.evidence/"TM_customer_template.xlsx";download.save_as(target)
         book=load_workbook(target);self.assertEqual([cell.value for cell in book.worksheets[0][1]],TEMPLATE_HEADERS);self.assertEqual(book.worksheets[0]["B2"].number_format,"@");book.close()

@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import render
 from django.views.decorators.http import require_GET, require_POST
@@ -11,7 +12,7 @@ from apps.imports.services import validate_upload,summary,result_page,commit_upl
 @require_GET
 @require_role(User.Role.ADMIN)
 def page(request):
-    return render(request,"imports/upload.html")
+    return render(request, "imports/upload.html", {"import_max_rows": f"{settings.IMPORT_MAX_ROWS:,}"})
 
 
 @require_GET
