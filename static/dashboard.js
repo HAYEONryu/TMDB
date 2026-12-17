@@ -12,7 +12,7 @@ const siteLink=(path,site,category,employee,sort)=>path+'?'+new URLSearchParams(
 function renderSummary(data){
   const target=$('dashboard-summary'),e=data.employee,m=data.manager;
   const items=e?
-    [['기한 지난 재콜',e.callbacks_overdue,'우선 연락 · 현재 시각 이전','calendar','overdue'],['오늘 남은 재콜',e.callbacks_remaining,'오늘 처리 · 현재 시각부터 자정 전','calendar','callbacks_remaining'],['오늘 방문예약',e.visits_today,'예약 확인 · 오늘 지난 시각도 포함','calendar','visits'],['오늘 받은 고객',e.current_assignment_today_held,'상담 시작 · 현재 배정 유지 고객','distribute','new_today']]:
+    [['기한 지난 재콜',e.callbacks_overdue,'우선 연락 · 현재 시각 이전','calendar','overdue'],['오늘 남은 재콜',e.callbacks_remaining,'오늘 처리 · 현재 시각부터 자정 전','calendar','callbacks_remaining'],['오늘 방문예약',e.visits_today,'예약 확인 · 오늘 지난 시각도 포함','calendar','visits'],['오늘 받은 고객',e.current_assignment_today_held,`오늘의 TM 전체 ${format(e.today_tm_total)}명 · 이전 배정 ${format(e.today_tm_total-e.current_assignment_today_held)}명 포함`,'distribute','new_today']]:
     [['미배정 고객',data.counts.unassigned,'분배 대기 · 현재 유효한 배정 없음','distribute',null,siteLink('/app/admin/assignments',data.site_id)],['오늘 배정 유지',m.current_assignment_today_held,'오늘 배정되어 현재 담당자가 있는 고객 · 회수 제외','customers',null,siteLink('/app/admin/customers',data.site_id,'new_today',null,'assigned_at')],['기한 지난 재콜',m.callbacks_overdue,'우선 확인 · 담당자와 예정 시각 확인','calendar',null,siteLink('/app/admin/customers',data.site_id,'overdue',null,'callback_due_at')],['이관 필요',data.transfer_needed,'담당자 확인 · 기존 이관 대상 기준','users',null,siteLink('/app/admin/users',data.site_id)+'#transfer-needed']];
   const list=document.createElement('dl');list.className='overview-metrics';
   items.forEach(([label,value,caption,symbol,category,href],index)=>{

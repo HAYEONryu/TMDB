@@ -1,15 +1,16 @@
 """Latest explicit result change per employee/customer/Korean day; no state inference."""
 import re
+from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta
 from django.db import connection, transaction
+from django.db.models.functions import TruncDate
 from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.http import require_GET
 from apps.accounts.access import AccessError, actor_identity, require_role
 from apps.accounts.models import User
 from apps.common.http import api_errors, identifier
-from apps.consultations.models import ConsultationRevision
-from apps.consultations.queries import audit_started_at
+from apps.consultations.queries import audit_started_at, staff_consultation_saves
 from apps.customers.cohorts import KST
 from apps.customers.employee import optional_queue_identity
 from apps.customers.models import Customer
@@ -19,25 +20,55 @@ RESULTS = [('NO_ANSWER','부재'),('DELETE_REQUEST','삭제요망'),('REJECTED',
            ('NEXT_SITE','다음현장 연락'),('INTERESTED','가망고객')]
 
 
+def result_counts_by_date(actor, site_id, start, end, now):
+    """Count each customer's final result change per Korean day for this employee."""
+    latest = staff_consultation_saves().filter(
+        actor=actor, customer__site_id=site_id,
+        changed_fields__contains=['call_result'], saved_at__gte=start, saved_at__lt=end, saved_at__lte=now,
+    ).annotate(day=TruncDate('saved_at', tzinfo=KST)).order_by(
+        'day', 'customer_id', '-saved_at', '-customer_version', '-pk',
+    ).distinct('day', 'customer_id').values_list('day', 'after_values')
+    counts = defaultdict(Counter)
+    for day, snapshot in latest.iterator(chunk_size=2000):
+        result = snapshot.get('call_result') if isinstance(snapshot, dict) else None
+        if not isinstance(snapshot, dict) or 'call_result' not in snapshot or (
+            result not in (None, '') and result not in Customer.CallResult.values
+        ):
+            counts[day] = None
+        elif result and counts[day] is not None:
+            counts[day][result] += 1
+    return counts
+
+
+def result_summary(day, counts, beginning):
+    """Use the same coverage and units for the daily breakdown and performance."""
+    if counts is None or beginning is None or day < beginning.date():
+        return {'status': 'unavailable', 'attempts': None, 'connected': None}
+    attempts = counts.total()
+    return {
+        'status': 'partial' if day == beginning.date() and beginning.time() != time.min else 'available',
+        'attempts': attempts,
+        'connected': attempts - counts[Customer.CallResult.NO_ANSWER],
+    }
+
+
 def daily_results(actor, site_id, day, now):
-    start=datetime.combine(day,time.min,KST);end=start+timedelta(days=1)
-    beginning=audit_started_at()
-    available=beginning is not None and day>=beginning.astimezone(KST).date()
-    status='partial' if available and day==beginning.astimezone(KST).date() and beginning.astimezone(KST).time()!=time.min else 'available' if available else 'unavailable'
-    counts={code:0 for code,_ in RESULTS}
-    if available:
-        latest=ConsultationRevision.objects.filter(actor=actor,customer__site_id=site_id,
-            source__in=['MANUAL','AI_APPLIED'],changed_fields__contains=['call_result'],
-            saved_at__gte=start,saved_at__lt=end,saved_at__lte=now
-        ).order_by('customer_id','-saved_at','-customer_version','-pk').distinct('customer_id').values_list('after_values',flat=True)
-        for snapshot in latest.iterator(chunk_size=2000):
-            if not isinstance(snapshot,dict) or 'call_result' not in snapshot or snapshot['call_result'] not in [None,'',*Customer.CallResult.values]:
-                status='unavailable'
-            elif snapshot['call_result'] in counts:
-                counts[snapshot['call_result']]+=1
-    return {'date':day.isoformat(),'status':status,'coverage_from':beginning.isoformat() if beginning else None,
-        'earliest_date':beginning.astimezone(KST).date().isoformat() if beginning else None,
-        'items':[{'code':code,'label':label,'count':None if status=='unavailable' else counts[code]} for code,label in RESULTS]}
+    start = datetime.combine(day, time.min, KST)
+    audit_start = audit_started_at()
+    beginning = audit_start.astimezone(KST) if audit_start else None
+    counts = Counter()
+    if beginning and day >= beginning.date():
+        counts = result_counts_by_date(actor, site_id, start, start + timedelta(days=1), now).get(day, counts)
+    summary = result_summary(day, counts, beginning)
+    total = summary['attempts']
+    items = [{'code': code, 'label': label, 'count': None if total is None else counts[code]} for code, label in RESULTS]
+    return {
+        'date': day.isoformat(), 'status': summary['status'], 'total': total,
+        'other_count': None if total is None else total - sum(item['count'] for item in items),
+        'coverage_from': audit_start.isoformat() if audit_start else None,
+        'earliest_date': beginning.date().isoformat() if beginning else None,
+        'items': items,
+    }
 
 
 @require_GET

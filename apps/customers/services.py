@@ -11,7 +11,7 @@ from apps.assignments.models import Assignment
 from apps.callbacks.models import Callback
 from apps.common.http import identifier
 from apps.common.receipts import fingerprint, replay, remember
-from apps.common.validation import normalize_phone
+from apps.common.validation import NEW_CUSTOMER_PHONE_ERROR, normalize_new_customer_phone, normalize_phone
 from apps.common.transactions import business_write, retry_transient_write
 from apps.consultations.models import ConsultationRevision
 from apps.consultations.snapshots import audit_snapshot
@@ -55,7 +55,7 @@ def datetime_value(value):
     return result
 
 
-def normalized_changes(customer, changes):
+def normalized_changes(customer, changes, *, creating=False):
     if not isinstance(changes, dict) or not changes or set(changes) - EDITABLE_FIELDS:
         invalid("수정할 수 없는 필드가 포함되었거나 변경값이 없습니다.")
     result = {}
@@ -66,9 +66,10 @@ def normalized_changes(customer, changes):
             result[field] = value.strip()
         elif field == "phone_normalized":
             try:
-                result[field] = normalize_phone(value)
+                normalize_contact = normalize_new_customer_phone if creating else normalize_phone
+                result[field] = normalize_contact(value)
             except ValidationError:
-                invalid("연락처는 010으로 시작하는 11자리 텍스트로 입력해 주세요.")
+                invalid(NEW_CUSTOMER_PHONE_ERROR if creating else "연락처는 010으로 시작하는 11자리 텍스트로 입력해 주세요.")
         elif field in {"visit_at", "callback_due_at"}:
             result[field] = datetime_value(value)
         elif field in CURRENT_CHOICES:
@@ -125,9 +126,9 @@ def create_customer(actor, body):
         if site is None:
             raise AccessError("SITE_DELETED", "현장이 삭제되었거나 존재하지 않습니다.", 409)
         customer = Customer(site=site)
-        values = normalized_changes(customer, body["values"])
+        values = normalized_changes(customer, body["values"], creating=True)
         if "phone_normalized" not in values:
-            invalid("연락처는 010으로 시작하는 11자리 텍스트로 입력해 주세요.")
+            invalid(NEW_CUSTOMER_PHONE_ERROR)
         if Customer.objects.filter(deleted_at=None, phone_normalized=values["phone_normalized"]).exists():
             raise AccessError("DUPLICATE_PHONE", "전체 현장의 휴지통 제외 고객 중 같은 연락처가 있습니다.", 409)
         due = values.pop("callback_due_at", None)

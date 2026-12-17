@@ -13,7 +13,7 @@ from apps.callbacks.models import Callback
 from apps.common.http import identifier
 from apps.customers.models import Customer, CustomerDeletionRequest
 from apps.customers.cohorts import CATEGORIES, category_filter
-from apps.customers.tm import with_last_tm_date, with_tm_state
+from apps.customers.tm import today_tm_customers, with_last_tm_date, with_tm_state
 from apps.sites.models import GlobalSettings, Site
 
 KST = ZoneInfo("Asia/Seoul")
@@ -85,14 +85,10 @@ def scoped(actor, params, now=None):
         if view == "today":current_ids = current_ids.filter(assigned_at__lte=now)
         current_ids = current_ids.order_by("pk").distinct("pk").values("pk")
         query = query.filter(current_assignment_id__in=current_ids)
-    if actor.role != User.Role.ADMIN or view == "today":
-        query = with_tm_state(query, now, include_today=view == "today", include_call_date=actor.role != User.Role.ADMIN)
     if view == "today":
-        today = timezone.localdate(now, KST)
-        start = datetime.combine(today, time.min, KST)
-        end = start + timedelta(days=1)
-        query = query.filter(Q(assigned_at__gte=start, assigned_at__lt=end) | Q(tm_initial_done=False) |
-            Q(tm_due_pending=True) | Q(tm_call_done_today=True) | Q(tm_callback_done_today=True))
+        query = today_tm_customers(query, now, include_call_date=actor.role != User.Role.ADMIN)
+    elif actor.role != User.Role.ADMIN:
+        query = with_tm_state(query, now, include_call_date=True)
     category = params.get('dashboard_category')
     if category:
         if category not in CATEGORIES or view == 'trash':error()

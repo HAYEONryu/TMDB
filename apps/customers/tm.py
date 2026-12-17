@@ -1,6 +1,6 @@
 """TM completion and displayed date for the current assignment."""
 from datetime import datetime, timezone as datetime_timezone
-from django.db.models import BooleanField, Case, CharField, Exists, OuterRef, Subquery, Value, When
+from django.db.models import BooleanField, Case, CharField, Exists, OuterRef, Q, Subquery, Value, When
 from django.db.models.functions import Coalesce, Greatest
 from django.utils import timezone
 from apps.callbacks.models import Callback
@@ -85,3 +85,13 @@ def with_tm_state(query, now=None, *, include_today=False, include_call_date=Fal
     return query.annotate(tm_call_done_today=Exists(calls.filter(saved_at__gte=start,
                               after_values__call_result__in=Customer.CallResult.values)),
                           tm_callback_done_today=Exists(completed))
+
+
+def today_tm_customers(query, now, *, include_call_date=False):
+    """Select the customers shown in the unfiltered Today's TM list."""
+    start, end = day_bounds(now)
+    return with_tm_state(query, now, include_today=True, include_call_date=include_call_date).filter(
+        Q(current_assignment__assigned_at__gte=start, current_assignment__assigned_at__lt=end)
+        | Q(tm_initial_done=False) | Q(tm_due_pending=True)
+        | Q(tm_call_done_today=True) | Q(tm_callback_done_today=True)
+    )

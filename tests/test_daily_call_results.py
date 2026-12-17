@@ -52,6 +52,26 @@ class DailyCallResultTests(Fixtures,TransactionTestCase):
         self.assertEqual(self.counts(site=self.second)['INTERESTED'],1)
         self.assertEqual(self.counts(client=login(self.other))['NO_ANSWER'],1)
         payload=self.report();self.assertNotIn(self.row.phone_normalized,str(payload));self.assertNotIn(self.row.customer_name,str(payload))
+        self.assertEqual((payload['total'], payload['other_count']), (9, 4))
+
+    def test_116_saved_results_with_44_no_answers_match_today_and_monthly_metrics(self):
+        results = ['NO_ANSWER']*44 + ['DELETE_REQUEST']*13 + ['REJECTED']*58 + ['INTERESTED']
+        rows = self.customers(len(results), offset=100)
+        ConsultationRevision.objects.bulk_create([
+            ConsultationRevision(customer=row, actor=self.employee, saved_at=self.now, customer_version=1,
+                                 changed_fields=['call_result'], source='MANUAL', after_values={'call_result': result})
+            for row, result in zip(rows, results)
+        ])
+        self.note('NO_ANSWER', row=rows[-1], at=self.now-timedelta(minutes=5))
+        daily = self.report()
+        self.assertEqual((daily['total'], daily['other_count'], self.counts()['NO_ANSWER']), (116, 0, 44))
+        payload = self.client.get('/api/dashboard/performance', {'site_id': str(self.site.pk)}).json()
+        today = payload['today']
+        row = next(row for row in payload['rows'] if row['date'] == today['date'])
+        self.assertEqual((today['attempts'], today['connected']), (116, 72))
+        self.assertEqual((row['call_count'], row['connected_count']), (116, 72))
+        self.assertEqual(payload['totals']['call']['count'], 116)
+        self.assertFalse(CustomerActivity.objects.filter(kind='CALL').exists())
 
     def test_kst_boundaries_latest_version_tie_future_exclusion_and_next_day_reassignment(self):
         self.note('REJECTED',at=datetime.fromisoformat('2026-11-17T14:59:59+00:00'))
@@ -164,6 +184,8 @@ class DailyCallResultTests(Fixtures,TransactionTestCase):
         data=performance(self.employee,self.site.pk,self.now.date().replace(day=1),self.now)
         self.assertEqual(next(r for r in data['rows'] if r['date']=='2026-11-18')['visit_count'],0)
         self.assertTrue(all(v==0 for v in self.counts().values()))
+        self.assertEqual((data['today']['attempts'], data['today']['connected']), (1, 1))
+        self.assertEqual(self.report()['other_count'], 1)
 
     def test_auth_validation_and_no_foreign_employee_selection(self):
         self.assertEqual(login(self.admin).get('/api/dashboard/call-results').status_code,403)

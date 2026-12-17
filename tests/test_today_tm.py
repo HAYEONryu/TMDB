@@ -4,6 +4,7 @@ import json
 from unittest.mock import patch
 from uuid import uuid4
 from django.db import IntegrityError, connection
+from django.db.migrations.recorder import MigrationRecorder
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from apps.assignments.models import Assignment
@@ -24,6 +25,9 @@ class TodayTMTests(Fixtures, TestCase):
     def setUp(self):
         self.now=datetime(2026,11,17,14,30,tzinfo=KST)
         timer=patch('django.utils.timezone.now',side_effect=lambda:self.now);timer.start();self.addCleanup(timer.stop)
+        MigrationRecorder.Migration.objects.filter(app='consultations', name='0001_initial').update(
+            applied=self.now-timedelta(days=10),
+        )
         self.prepare();self.client=login(self.employee)
         self.row=self.customers()[0];self.assign(self.row,at=self.now-timedelta(days=1))
 
@@ -88,7 +92,7 @@ class TodayTMTests(Fixtures, TestCase):
         self.assertEqual(CustomerActivity.objects.filter(customer=self.row,kind='CALL').count(),1)
         historical=performance(self.employee,self.site.pk,self.now.date().replace(day=1),self.now)
         yesterday=next(r for r in historical['rows'] if r['date']=='2026-11-17')
-        self.assertEqual(yesterday['call_count'],1)
+        self.assertEqual(yesterday['call_count'],0)
 
     def test_failed_clear_preserves_server_completion_until_confirmed_retry(self):
         self.save(call_result='NO_ANSWER')
@@ -224,5 +228,5 @@ class TodayTMTests(Fixtures, TestCase):
         self.save(call_result='NO_ANSWER')
         self.assertEqual(self.statuses()[str(self.row.pk)],'COMPLETED')
         report=performance(self.employee,self.site.pk,self.now.date().replace(day=1),self.now)
-        self.assertEqual((report['today']['attempts'],report['today']['connected']),(0,0))
+        self.assertEqual((report['today']['attempts'],report['today']['connected']),(1,0))
         self.assertFalse(CustomerActivity.objects.exists())

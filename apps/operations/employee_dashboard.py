@@ -12,12 +12,12 @@ from apps.accounts.access import AccessError, actor_identity, require_role
 from apps.accounts.models import User
 from apps.callbacks.models import Callback
 from apps.common.http import api_errors, identifier
-from apps.consultations.models import ConsultationRevision
 from apps.customers.choices import customer_schema
 from apps.customers.employee import optional_queue_identity
 from apps.customers.models import Customer
 from apps.customers.queries import KST, enriched, integer, serialize
 from apps.customers.cohorts import current_customers as current_cohort, category_filter, CATEGORIES
+from apps.customers.tm import today_tm_customers
 from apps.consultations.queries import consultation_saves
 from apps.sites.models import GlobalSettings, Site
 
@@ -36,9 +36,10 @@ def daily_report(person, site_id, start, end, now):
     completed = callbacks.filter(status='COMPLETED', completed_by=person,
         completed_at__gte=start, completed_at__lte=now)
     pending = callbacks.filter(status='PENDING')
-    saves = consultation_saves().filter(customer_id=OuterRef('pk'),
-        assignment_id=OuterRef('current_assignment_id'), actor=person,
-        saved_at__gte=start, saved_at__lte=now, source__in=['MANUAL', 'AI_APPLIED'])
+    saves_today = consultation_saves().filter(
+        actor=person, customer__site_id=site_id, saved_at__gte=start, saved_at__lt=end, saved_at__lte=now,
+    )
+    saves = saves_today.filter(customer_id=OuterRef('pk'), assignment_id=OuterRef('current_assignment_id'))
     work = live.annotate(due_callback=Exists(pending), completed_callback=Exists(completed),
         saved_consultation=Exists(saves)).filter(new_today(start, end) | Q(due_callback=True) | Q(completed_callback=True))
     total = work.count()
@@ -60,6 +61,8 @@ def daily_report(person, site_id, start, end, now):
             contracted_held=Count('pk', filter=Q(contract_status='CONTRACTED')))
     completed_count=Callback.objects.filter(customer__site_id=site_id,status='COMPLETED',completed_by=person,completed_at__gte=start,completed_at__lte=now).count()
     return {**counts, 'consultation_progress': {'completed':counts['consultations_today'],'total':counts['current_assignment_today_held']},
+        'consultation_customers_today': saves_today.aggregate(total=Count('customer_id', distinct=True))['total'],
+        'today_tm_total': today_tm_customers(live, now).count(),
         'callbacks_completed_today':completed_count, 'tm': {'total': total, 'completed': done,
             'percent': round(done * 100 / total, 1) if total else 0},
         'site_contracted_total': Customer.objects.filter(site_id=site_id, deleted_at=None, contract_status='CONTRACTED').count()}

@@ -100,8 +100,12 @@ async function loadSchedule(page=1){
 }
 function work(data){
   const e=data.employee,p=e.consultation_progress,progress=text('article','','employee-work-result'),completed=text('article','','employee-work-result');
-  const score=text('strong',p.total?`${number(p.completed)} / ${number(p.total)}명`:'오늘 배정된 고객 없음');score.id='employee-consultation-value';
-  progress.append(text('h3','오늘 상담 저장'),score,text('p','오늘 받은 고객 중 상담 기록을 저장한 인원입니다.','tm-basis'));const help=text('details','','metric-help');help.append(text('summary','집계 기준'),text('p','같은 고객은 한 번만 셉니다. 이름·연락처·관리자 비고만 수정한 경우는 제외합니다. 현재 배정에서 내가 저장한 기록 기준입니다.'));progress.append(help);
+  const total=text('strong',number(e.consultation_customers_today)+'명');total.id='employee-consultation-total';
+  const score=text('span',p.total?`${number(p.completed)} / ${number(p.total)}명`:'오늘 배정된 고객 없음');score.id='employee-consultation-value';
+  const newAssignments=text('p','','tm-basis');newAssignments.append(p.total?'오늘 받은 고객의 상담 저장 ': '',score);
+  const help=text('details','','metric-help');help.append(text('summary','집계 기준'),
+    text('p','선택 현장에서 오늘 내가 상담을 저장한 고객을 한 번씩 셉니다. 이전 배정 고객도 포함합니다. 이름·연락처·관리자 비고만 수정한 경우는 제외합니다.'));
+  progress.append(text('h3','오늘 상담 저장 고객'),total,newAssignments,help);
   const value=text('strong',number(e.callbacks_completed_today)+'건');value.id='employee-callback-completed';completed.append(text('h3','오늘 재콜 완료'),value,text('p','선택 현장에서 내가 오늘 완료한 재콜 일정 수입니다. 예정일과 현재 담당자가 바뀌어도 완료한 작업은 유지됩니다.','tm-basis'));
   $('dashboard-statistics').replaceChildren(progress,completed);
   const holdings=text('div','','employee-holdings'),held=text('div',''),contract=text('div','');

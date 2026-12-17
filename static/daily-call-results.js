@@ -27,7 +27,10 @@ export class DailyCallResults{
       $('call-results-date').value=data.date;$('call-results-date').max=data.business_date;
       const maximum=Math.max(1,...data.items.map(item=>item.count||0));
       for(const item of data.items){const cell=document.querySelector('[data-call-result="'+item.code+'"]');cell.textContent=item.count===null?'집계 자료 없음':new Intl.NumberFormat('ko-KR').format(item.count)+'명';cell.parentElement.style.setProperty('--result-percent',(item.count==null?0:item.count/maximum*100)+'%');}
-      $('call-results-status').textContent=data.date+' · 한국 시간 · '+(data.status==='unavailable'?'집계 자료 없음':data.status==='partial'?'이력 도입일의 일부 기록입니다.':'조회 완료');
+      const format=new Intl.NumberFormat('ko-KR');
+      const other=data.other_count>0?` (기타 결과 ${format.format(data.other_count)}명 포함)`:'';
+      const resultSummary=data.total===null?'집계 자료 없음':`결과 기록 ${format.format(data.total)}명${other}`;
+      $('call-results-status').textContent=`${data.date} · 한국 시간 · ${resultSummary}`+(data.status==='partial'?' · 이력 도입일의 일부 기록입니다.':'');
       $('call-results-coverage').textContent=data.earliest_date?'상담 이력 도입: '+data.earliest_date+' · 이전 기간이나 결과 스냅샷이 부족한 날은 집계 자료 없음입니다.':'상담 이력 도입 시점을 확인할 수 없어 집계 자료 없음으로 표시합니다.';
     }catch(error){
       if(sequence!==this.sequence)return;

@@ -1,4 +1,4 @@
-"""Real event counts, ownership-independent attribution and KST calendar boundaries."""
+"""Call-result and visit counts, historical attribution, and KST boundaries."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from threading import Barrier
@@ -85,7 +85,7 @@ class EmployeePerformanceTests(Fixtures, TransactionTestCase):
         self.now += timedelta(minutes=1)
         self.save_result(self.a, None)
         day = self.day(self.report('2026-10'), '2026-10-31')
-        self.assertEqual((day['prospect_count'], day['call_count'], day['connected_count'], day['visit_count']), (1, 1, 1, 1))
+        self.assertEqual((day['prospect_count'], day['call_count'], day['connected_count'], day['visit_count']), (1, 2, 2, 1))
         self.save_result(self.a, 'INTERESTED')
         self.assertEqual(self.day(self.report(), '2026-11-01')['prospect_count'], 1)
         self.save_result(self.a, None)
@@ -109,7 +109,7 @@ class EmployeePerformanceTests(Fixtures, TransactionTestCase):
         revisions=ConsultationRevision.objects.count()
         self.recall_one(self.a)
         after=self.report();self.assertEqual(self.day(after,'2026-11-17')['prospect_count'],0)
-        self.assertEqual((after['today']['attempts'],after['today']['connected']),(2,1))
+        self.assertEqual((after['today']['attempts'],after['today']['connected']),(1,1))
         self.assertEqual(self.day(after,'2026-11-17')['visit_count'],1)
         self.assertEqual(ConsultationRevision.objects.count(),revisions)
         daily=self.client.get('/api/dashboard/call-results',{'date':'2026-11-17','site_id':str(self.site.pk)}).json()
@@ -133,18 +133,17 @@ class EmployeePerformanceTests(Fixtures, TransactionTestCase):
 
     def test_two_same_day_prospects_only_recalled_assignment_removed(self):
         self.save_result(self.a,'INTERESTED');self.save_result(self.b,'INTERESTED')
-        self.record(connection='CONNECTED');self.record(self.b,connection='NOT_CONNECTED')
         self.assertEqual(self.day(self.report(),'2026-11-17')['prospect_count'],2)
         self.recall_one(self.a)
         data=self.report();self.assertEqual(self.day(data,'2026-11-17')['prospect_count'],1)
-        self.assertEqual((data['today']['attempts'],data['today']['connected']),(2,1))
+        self.assertEqual((data['today']['attempts'],data['today']['connected']),(2,2))
         self.b.refresh_from_db();self.assertIsNotNone(self.b.current_assignment_id)
 
     @override_settings(SCHEDULER_START_DATE='')
     def test_automatic_recall_end_reason_excludes_legacy_prospect_record(self):
         # A legacy revision may exist without the current first_activity marker.
         # Do not change the scheduler's existing unprogressed-only eligibility.
-        self.revision();self.record(connection='CONNECTED')
+        self.revision(fields=['call_result'])
         self.assertEqual(self.day(self.report(),'2026-11-17')['prospect_count'],1)
         assignment=self.a.current_assignment
         self.now=datetime(2026,11,22,23,1,tzinfo=KST);self.client=login(self.employee)
@@ -173,18 +172,20 @@ class EmployeePerformanceTests(Fixtures, TransactionTestCase):
         self.recall_one(self.a)
         self.assertEqual(self.day(self.report(),'2026-11-17')['prospect_count'],0)
 
-    def test_two_calls_one_connected_retry_unknown_and_today_row_match(self):
+    def test_activity_records_are_idempotent_and_only_saved_results_count_as_calls(self):
         body=self.body_for(connection='CONNECTED');result,status=record_activity(self.employee,self.a.pk,body)
         self.assertEqual(status,201)
         self.assertEqual(record_activity(self.employee,self.a.pk,body),(result,200))
         self.record(connection='NOT_CONNECTED')
+        self.record(connection='UNKNOWN')
+        self.assertEqual((self.report()['today']['attempts'],self.report()['today']['connected']),(0,0))
+        self.assertEqual(CustomerActivity.objects.count(),3)
+        self.assertFalse(ConsultationRevision.objects.exists())
+        self.save_result(self.a,'NO_ANSWER')
+        self.save_result(self.b,'REJECTED')
         data=self.report()
         self.assertEqual((data['today']['attempts'],data['today']['connected']),(2,1))
         self.assertEqual(self.day(data,'2026-11-17')['call_count'],2)
-        self.record(connection='UNKNOWN')
-        self.assertEqual((self.report()['today']['attempts'],self.report()['today']['connected']),(3,1))
-        self.assertEqual(CustomerActivity.objects.count(),3)
-        self.assertFalse(ConsultationRevision.objects.exists())
 
     def test_saves_current_states_completed_callback_and_booked_visit_are_not_calls_or_actual_visits(self):
         Customer.objects.filter(pk=self.a.pk).update(call_result='VISITED',visit_at=self.now)
@@ -211,7 +212,7 @@ class EmployeePerformanceTests(Fixtures, TransactionTestCase):
 
     def test_recall_reassignment_and_trash_preserve_attribution_and_own_receipt(self):
         body=self.body_for(connection='CONNECTED');record_activity(self.employee,self.a.pk,body)
-        self.record(kind='VISIT');self.revision()
+        self.record(kind='VISIT');self.revision(fields=['call_result'])
         change_assignee(self.admin,self.a.pk,self.assignee_body(self.a,self.other))
         self.a.refresh_from_db()
         self.assertEqual(record_activity(self.employee,self.a.pk,body)[1],200)
@@ -225,16 +226,16 @@ class EmployeePerformanceTests(Fixtures, TransactionTestCase):
         trash_operation(self.admin,{'site_id':str(self.site.pk),'customer_ids':[str(self.a.pk)],'idempotency_key':str(uuid4())})
         self.assertEqual(self.report()['today']['attempts'],1)
         self.assertEqual(self.day(self.report(),'2026-11-17')['visit_count'],1)
-        self.record(self.b,connection='CONNECTED')
+        self.save_result(self.b,'REJECTED')
         recall(self.admin,self.recall_body(employee_id=str(self.employee.pk)))
         self.assertEqual(self.report()['today']['attempts'],2)
 
     def test_kst_midnight_month_end_leap_year_actual_visit_day_and_future_dates(self):
         self.now=datetime(2028,3,1,0,0,tzinfo=KST)
         self.client=login(self.employee)
-        for at in ['2028-02-29T14:59:59.999999Z','2028-02-29T15:00:00Z']:
-            self.record(occurred_at=at,connection='CONNECTED')
-        self.record(kind='VISIT',visited_on='2028-02-29');self.revision(at=datetime(2028,2,29,23,59,59,tzinfo=KST))
+        self.revision(at=datetime.fromisoformat('2028-02-29T14:59:59.999999+00:00'),fields=['call_result'])
+        self.revision(at=datetime.fromisoformat('2028-02-29T15:00:00+00:00'),fields=['call_result'])
+        self.record(kind='VISIT',visited_on='2028-02-29')
         feb=self.report('2028-02');march=self.report()
         self.assertEqual(len(feb['rows']),29);self.assertEqual(feb['rows'][-1]['date'],'2028-02-29')
         self.assertEqual((feb['rows'][-1]['call_count'],feb['rows'][-1]['prospect_count'],feb['rows'][-1]['visit_count']),(1,1,1))
@@ -244,9 +245,9 @@ class EmployeePerformanceTests(Fixtures, TransactionTestCase):
 
     def test_coverage_missing_snapshots_known_zero_and_before_tracking_are_distinct(self):
         data=self.report('2026-10')
-        self.assertIsNone(self.day(data,'2026-10-09')['call_count'])
-        self.assertEqual(self.day(data,'2026-10-09')['call_status'],'unavailable')
-        self.assertEqual(self.day(data,'2026-10-10')['call_status'],'partial')
+        self.assertEqual(self.day(data,'2026-10-09')['call_count'],0)
+        self.assertEqual(self.day(data,'2026-10-09')['visit_status'],'unavailable')
+        self.assertEqual(self.day(data,'2026-10-10')['visit_status'],'partial')
         self.assertEqual(self.day(data,'2026-10-11')['call_count'],0)
         self.assertEqual(self.day(data,'2026-10-11')['prospect_count'],0)
         self.revision(at=datetime(2026,8,15,tzinfo=KST))
@@ -254,14 +255,17 @@ class EmployeePerformanceTests(Fixtures, TransactionTestCase):
         self.assertIsNone(august['rows'][0]['prospect_count'])
         self.assertIsNone(self.day(august,'2026-08-15')['prospect_count'])
         self.assertIsNone(self.day(august,'2026-08-16')['prospect_count'])
-        self.revision(snapshot=False)
+        self.revision(snapshot=False,fields=['call_result'])
         self.assertIsNone(self.day(self.report(),'2026-11-17')['prospect_count'])
-        PerformanceTracking.objects.all().delete()
         self.assertIsNone(self.report()['today']['attempts'])
+        self.revision(fields=['call_result'],result='REJECTED')
+        PerformanceTracking.objects.all().delete()
+        self.assertEqual(self.report()['today']['attempts'],1)
+        self.assertIsNone(self.day(self.report(),'2026-11-17')['visit_count'])
 
     def test_employee_site_scope_strict_month_validation_and_no_pii(self):
-        self.record(connection='CONNECTED');self.record(self.outside,connection='CONNECTED')
-        self.record(self.foreign,actor=self.other,connection='CONNECTED')
+        self.save_result(self.a,'INTERESTED');self.save_result(self.outside,'REJECTED')
+        self.save_result(self.foreign,'NO_ANSWER',self.other)
         data=self.report();self.assertEqual(data['today']['attempts'],1)
         self.assertEqual(self.report(site=self.second)['today']['attempts'],1)
         self.assertNotIn(self.a.customer_name,str(data));self.assertNotIn(self.a.phone_normalized,str(data))

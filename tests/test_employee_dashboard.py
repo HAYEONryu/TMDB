@@ -3,6 +3,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from django.test import TransactionTestCase, override_settings
+from apps.assignments.services import change_assignee
 from apps.callbacks.models import Callback
 from apps.consultations.models import ConsultationRevision
 from apps.customers.models import Customer
@@ -38,11 +39,11 @@ class EmployeeDashboardTests(Fixtures, TransactionTestCase):
             completed_at=(completed_at or self.now) if status=='COMPLETED' else None,
             cancelled_at=self.now if status=='CANCELLED' else None)
 
-    def save(self, customer, *, fields=None, source='MANUAL', actor=None, at=None):
+    def save(self, customer, *, fields=None, source='MANUAL', actor=None, at=None, after_values=None):
         version=self.versions.get(customer.pk, 0)+1;self.versions[customer.pk]=version
         return ConsultationRevision.objects.create(customer=customer, assignment=customer.current_assignment,
             actor=actor or self.employee, saved_at=at or self.now, customer_version=version,
-            changed_fields=fields or ['notes'], source=source)
+            changed_fields=fields or ['notes'], source=source, after_values=after_values or {})
 
     def test_tm_deduplicates_assigned_and_callbacks_and_retains_completed_callbacks(self):
         a,b,c,d,e,f=self.customers(6)
@@ -57,6 +58,36 @@ class EmployeeDashboardTests(Fixtures, TransactionTestCase):
         self.assertEqual(self.report()['tm'], {'total':5,'completed':2,'percent':40.0})
         self.save(b, source='AI_APPLIED')
         self.assertEqual(self.report()['tm'], {'total':5,'completed':3,'percent':60.0})
+
+    def test_dashboard_distinguishes_today_list_new_assignments_and_all_consultation_customers(self):
+        new, renamed, carried, previously_completed, reassigned, foreign = self.customers(6)
+        for row in [new, renamed, reassigned]:
+            self.assign(row)
+        for row in [carried, previously_completed]:
+            self.assign(row, at=self.now-timedelta(days=3))
+        self.assign(foreign, self.other)
+        outside = self.customers(site=self.second, offset=20)[0]
+        self.assign(outside)
+
+        self.save(new)
+        self.save(new, source='AI_APPLIED')
+        self.save(renamed, fields=['customer_name'])
+        self.save(carried, fields=['call_result'], after_values={'call_result': 'NO_ANSWER'})
+        self.save(previously_completed, fields=['call_result'], at=self.now-timedelta(days=1),
+                  after_values={'call_result': 'REJECTED'})
+        self.save(previously_completed)
+        self.save(reassigned)
+        change_assignee(self.admin, reassigned.pk, self.assignee_body(reassigned, self.other))
+        self.save(foreign, actor=self.other)
+        self.save(outside)
+
+        report = self.report()
+        self.assertEqual(report['current_assignment_today_held'], 2)
+        self.assertEqual(report['consultation_progress'], {'completed': 1, 'total': 2})
+        self.assertEqual(report['consultation_customers_today'], 4)
+        listing = self.client.get('/api/customers', {'view': 'today', 'site_id': str(self.site.pk)}).json()
+        self.assertCountEqual([row['id'] for row in listing['data']], map(str, [new.pk, renamed.pk, carried.pk]))
+        self.assertEqual(report['today_tm_total'], listing['total'])
 
     def test_lists_match_day_counts_and_do_not_expose_other_owners_or_private_notes(self):
         today,past,future,other,trashed=self.customers(5)

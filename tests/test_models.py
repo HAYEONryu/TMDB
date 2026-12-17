@@ -53,7 +53,8 @@ class DatabaseConstraintTests(TestCase):
         Customer.objects.create(site=other_site, customer_name="가상고객", phone_normalized=self.customer.phone_normalized)
 
     def test_invalid_phone_enum_and_version_rejected_in_database(self):
-        for values in [{"phone_normalized": "1012345678"}, {"call_result": "INVALID"}, {"contract_status": "INVALID"}, {"version": 0}]:
+        for values in [{"phone_normalized": "02123456"}, {"phone_normalized": "02-940-0001"},
+                       {"call_result": "INVALID"}, {"contract_status": "INVALID"}, {"version": 0}]:
             self.assert_database_rejects(lambda values=values: Customer.objects.filter(pk=self.customer.pk).update(**values))
         self.assert_database_rejects(lambda: User.objects.filter(pk=self.employee.pk).update(role="INVALID"))
 

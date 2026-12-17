@@ -5,6 +5,7 @@ from unittest.mock import patch
 import json
 from django.db import connection, DatabaseError
 from django.db.backends.utils import CursorWrapper
+from django.db.migrations.recorder import MigrationRecorder
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
 from django.utils import timezone
 from playwright.sync_api import expect
@@ -27,10 +28,13 @@ class EmployeePerformanceBrowserTests(Fixtures,StaticLiveServerTestCase):
         def create():
             now=timezone.now();today=now.astimezone(KST).date();start=datetime.combine(today,time.min,KST)
             PerformanceTracking.objects.update_or_create(pk=1,defaults={'started_at':start-timedelta(days=45)})
+            MigrationRecorder.Migration.objects.filter(app='consultations',name='0001_initial').update(
+                applied=start-timedelta(days=45),
+            )
             a,b,foreign=self.customers(3)
             self.assign(a);self.assign(b);self.assign(foreign,self.other)
             outside=self.customers(site=self.second,offset=50)[0];self.assign(outside)
-            Customer.objects.filter(pk=b.pk).update(visit_at=now,call_result='INTERESTED')
+            Customer.objects.filter(pk=b.pk).update(visit_at=now,call_result='NO_ANSWER')
             def record(row,actor,**fields):
                 return record_activity(actor,row.pk,{'site_id':str(row.site_id),'assignment_id':str(row.current_assignment_id),
                     'idempotency_key':str(uuid4()),**fields})
@@ -40,6 +44,10 @@ class EmployeePerformanceBrowserTests(Fixtures,StaticLiveServerTestCase):
             record(a,self.employee,kind='VISIT',visited_on=(today-timedelta(days=1)).isoformat())
             for version in [1,2]:ConsultationRevision.objects.create(customer=a,assignment=a.current_assignment,actor=self.employee,
                 customer_version=version,source='MANUAL',saved_at=now,changed_fields=['notes'],after_values={'call_result':'INTERESTED'})
+            for row, version, result in [(a, 3, 'INTERESTED'), (b, 1, 'NO_ANSWER')]:
+                ConsultationRevision.objects.create(customer=row, assignment=row.current_assignment, actor=self.employee,
+                    customer_version=version, source='MANUAL', saved_at=now, changed_fields=['call_result'],
+                    after_values={'call_result': result})
             return a,b,foreign,outside,today
         self.a,self.b,self.foreign,self.outside,self.today=self.db(create)
 
@@ -48,7 +56,7 @@ class EmployeePerformanceBrowserTests(Fixtures,StaticLiveServerTestCase):
     def test_monthly_prospect_removed_after_recall_without_changing_calls_visits_or_daily_results(self):
         self.seed();self.login(self.employee);page=self.page
         expect(self.today_row().locator('td')).to_have_text(['2','1','0'])
-        expect(page.locator('[data-call-result="INTERESTED"]')).to_have_text('0명')  # Seed has notes-only snapshots.
+        expect(page.locator('[data-call-result="INTERESTED"]')).to_have_text('1명')
         def recall_customer():
             self.a.refresh_from_db();change_assignee(self.admin,self.a.pk,self.assignee_body(self.a,None))
         self.db(recall_customer);page.locator('#dashboard-refresh').click()
@@ -120,10 +128,10 @@ class EmployeePerformanceBrowserTests(Fixtures,StaticLiveServerTestCase):
         expect(page.locator('#activity-dialog')).to_be_visible();page.keyboard.press('Escape')
         expect(trigger).to_be_focused()
         trigger.click();page.locator('#activity-connection').select_option('UNKNOWN');page.locator('#activity-submit').click()
-        expect(page.locator('#activity-dialog')).not_to_be_visible();expect(page.locator('#today-call-attempts')).to_have_text('3콜')
+        expect(page.locator('#activity-dialog')).not_to_be_visible();expect(page.locator('#today-call-attempts')).to_have_text('2콜')
         expect(page.locator('#today-call-connected')).to_have_text('1콜')
         trigger.click();page.locator('#activity-kind').select_option('VISIT');page.locator('#activity-visit-date').fill(self.today.isoformat());page.locator('#activity-submit').click()
-        expect(page.locator('#activity-dialog')).not_to_be_visible();expect(self.today_row().locator('td')).to_have_text(['3','1','1'])
+        expect(page.locator('#activity-dialog')).not_to_be_visible();expect(self.today_row().locator('td')).to_have_text(['2','1','1'])
         self.assertEqual(self.db(lambda:CustomerActivity.objects.filter(actor=self.employee,kind='CALL').count()),3)
         self.assertEqual(self.errors,[])
 
@@ -141,13 +149,13 @@ class EmployeePerformanceBrowserTests(Fixtures,StaticLiveServerTestCase):
         expect(page.locator('#activity-error')).to_contain_text('결과를 확인하지 못했습니다')
         page.locator('#activity-close').click();page.unroute('**/api/customers/*/activities',lose)
         page.once('dialog',lambda dialog:dialog.accept());page.reload()
-        expect(page.locator('#activity-pending')).to_be_visible();expect(page.locator('#today-call-attempts')).to_have_text('3콜')
+        expect(page.locator('#activity-pending')).to_be_visible();expect(page.locator('#today-call-attempts')).to_have_text('2콜')
         def retry(route):
             if route.request.method=='POST':keys.append(route.request.post_data_json['idempotency_key'])
             route.continue_()
         page.route('**/api/customers/*/activities',retry)
         page.locator('#activity-retry').click();expect(page.locator('#activity-pending')).not_to_be_visible()
-        expect(page.locator('#today-call-attempts')).to_have_text('3콜');expect(page.locator('#today-call-connected')).to_have_text('2콜')
+        expect(page.locator('#today-call-attempts')).to_have_text('2콜');expect(page.locator('#today-call-connected')).to_have_text('1콜')
         self.assertEqual(len(keys),2);self.assertEqual(keys[0],keys[1])
         self.assertEqual(self.errors,[])
 
@@ -193,6 +201,6 @@ class EmployeePerformanceBrowserTests(Fixtures,StaticLiveServerTestCase):
         expect(page.locator('#today-call-attempts')).to_have_text('0콜')
         self.db(lambda:PerformanceTracking.objects.all().delete())
         page.locator('#dashboard-refresh').click()
-        expect(page.locator('#today-call-attempts')).to_have_text('집계 자료 없음')
-        expect(self.today_row().locator('td').first).to_have_text('집계 자료 없음')
+        expect(page.locator('#today-call-attempts')).to_have_text('0콜')
+        expect(self.today_row().locator('td').last).to_have_text('집계 자료 없음')
         self.assertEqual(self.errors,[])

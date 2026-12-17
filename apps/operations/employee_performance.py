@@ -1,6 +1,7 @@
-"""Monthly evidence counts: never infer calls/actual visits from current state."""
+"""Monthly performance from saved call results, prospect history and actual visits."""
 import calendar
 import re
+from collections import Counter
 from datetime import date, datetime, time, timedelta
 from django.db import connection, transaction
 from django.db.models import BooleanField, Case, Count, OuterRef, Q, Subquery, Value, When
@@ -17,6 +18,7 @@ from apps.consultations.queries import staff_consultation_saves, audit_started_a
 from apps.customers.employee import optional_queue_identity
 from apps.customers.models import Customer
 from apps.customers.queries import KST
+from apps.operations.daily_call_results import result_counts_by_date, result_summary
 from apps.sites.models import GlobalSettings, Site
 
 
@@ -33,10 +35,11 @@ def performance(person, site_id, month, now):
     prospect_saves = saves.exclude(assignment__ended_at__lte=now,
         assignment__end_reason__in=[Assignment.EndReason.MANUAL_RECALL,Assignment.EndReason.AUTO_RECALL])
     # An isolated backdated revision does not prove coverage of earlier days.
-    prospect_start = audit_start
-    calls = CustomerActivity.objects.filter(actor=person, site_id=site_id, kind='CALL', occurred_at__lte=now)
-    call_days = {r['day']: r for r in calls.filter(occurred_at__gte=start, occurred_at__lt=end)
-        .annotate(day=TruncDate('occurred_at', tzinfo=KST)).values('day').annotate(count=Count('pk'),connected=Count('pk',filter=Q(connection='CONNECTED')))}
+    result_start = audit_start.astimezone(KST) if audit_start else None
+    call_days = result_counts_by_date(person, site_id, start, end, now)
+    if not month <= today < end.date():
+        today_start = datetime.combine(today, time.min, KST)
+        call_days.update(result_counts_by_date(person, site_id, today_start, today_start + timedelta(days=1), now))
     # A clear reverses the interest that was in effect immediately before it.
     # Follow the original actor and assignment, including clears in later months.
     next_result = saves.filter(customer_id=OuterRef('customer_id'), assignment_id=OuterRef('assignment_id'),
@@ -66,26 +69,23 @@ def performance(person, site_id, month, now):
     rows = []
     for n in range((end-start).days):
         day = month + timedelta(days=n)
-        cs, ps = status(day, tracking), status(day, prospect_start)
+        calls = result_summary(day, call_days.get(day, Counter()), result_start)
+        vs, ps = status(day, tracking), status(day, audit_start)
         if day in incomplete:
             ps = 'unavailable'
-        rows.append({'date': day.isoformat(), 'is_future': day > today,
-            'call_count': call_days.get(day, {}).get('count', 0) if cs in {'available', 'partial'} else None,
-            'connected_count': call_days.get(day, {}).get('connected', 0) if cs in {'available', 'partial'} else None,
+        future = day > today
+        rows.append({'date': day.isoformat(), 'is_future': future,
+            'call_count': None if future else calls['attempts'],
+            'connected_count': None if future else calls['connected'],
             'prospect_count': prospects.get(day, 0) if ps in {'available', 'partial'} else None,
-            'visit_count': visits.get(day, 0) if cs in {'available', 'partial'} else None,
-            'call_status': cs, 'prospect_status': ps, 'visit_status': cs})
-    today_start = datetime.combine(today, time.min, KST)
-    counts = calls.filter(occurred_at__gte=today_start).aggregate(attempts=Count('pk'),
-        connected=Count('pk', filter=Q(connection='CONNECTED')))
-    available = status(today, tracking) in {'available', 'partial'}
-    begins = [v.astimezone(KST).date().replace(day=1) for v in (tracking, prospect_start) if v is not None and v <= now]
+            'visit_count': visits.get(day, 0) if vs in {'available', 'partial'} else None,
+            'call_status': 'future' if future else calls['status'], 'prospect_status': ps, 'visit_status': vs})
+    begins = [v.astimezone(KST).date().replace(day=1) for v in (tracking, audit_start) if v is not None and v <= now]
     return {'month': month.strftime('%Y-%m'), 'rows': rows, 'totals': monthly_totals(rows),
-        'today': {'date': today.isoformat(), 'attempts': counts['attempts'] if available else None,
-                  'connected': counts['connected'] if available else None, 'status': status(today, tracking)},
-        'coverage': {'calls_from': tracking.isoformat() if tracking else None,
+        'today': {'date': today.isoformat(), **result_summary(today, call_days.get(today, Counter()), result_start)},
+        'coverage': {'calls_from': audit_start.isoformat() if audit_start else None,
                      'visits_from': tracking.isoformat() if tracking else None,
-                     'prospects_from': prospect_start.isoformat() if prospect_start else None},
+                     'prospects_from': audit_start.isoformat() if audit_start else None},
         'earliest_month': min(begins).strftime('%Y-%m') if begins else today.strftime('%Y-%m')}
 
 

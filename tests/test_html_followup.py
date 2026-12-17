@@ -127,7 +127,7 @@ class HTMLFollowupTests(Fixtures,TransactionTestCase):
         manager=next(r for r in response.json()['employees'] if r['id']==str(self.employee.pk))
         self.assertEqual(manager['rows'],employee['rows']);self.assertEqual(manager['totals'],employee['totals'])
         day=next(r for r in manager['rows'] if r['date']=='2026-11-18')
-        self.assertEqual((day['call_count'],day['connected_count'],day['prospect_count'],day['visit_count']),(2,1,1,1))
+        self.assertEqual((day['call_count'],day['connected_count'],day['prospect_count'],day['visit_count']),(2,2,1,1))
         self.assertEqual(login(self.employee).get('/api/dashboard/staff-performance').status_code,403)
         self.assertEqual(login(self.admin).get('/api/dashboard/staff-performance',{'month':'2026-12'}).status_code,422)
         User.objects.filter(pk=self.employee.pk).update(role=User.Role.ADMIN)

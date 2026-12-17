@@ -48,7 +48,7 @@ class Customer(TimestampedModel):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["site", "phone_normalized"], condition=Q(deleted_at__isnull=True), name="customer_site_live_phone_unique"),
-            models.CheckConstraint(condition=Q(phone_normalized__regex=r"^010[0-9]{8}$"), name="customer_phone_format"),
+            models.CheckConstraint(condition=Q(phone_normalized__regex=r"^[0-9]{9,11}$"), name="customer_phone_format"),
             models.CheckConstraint(condition=Q(customer_name="") | Q(customer_name__regex=r"\S"), name="customer_name_valid"),
             models.CheckConstraint(condition=Q(version__gte=1), name="customer_version_positive"),
             models.CheckConstraint(condition=Q(call_result__isnull=True) | Q(call_result__in=["NO_ANSWER", "REJECTED", "INTERESTED", "CALL_AGAIN", "VISIT_BOOKED", "VISITED", "REVISITED", "DELETE_REQUEST", "NEXT_SITE"]), name="customer_call_result_valid"),

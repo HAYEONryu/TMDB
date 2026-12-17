@@ -40,6 +40,19 @@ class CustomerCreateTests(Fixtures, TestCase):
         self.assertFalse(ConsultationRevision.objects.exists())
         self.assertEqual(OperationEvent.objects.filter(operation='CUSTOMER_CREATED', actor=self.admin).count(), 1)
 
+    def test_accepts_all_supported_contact_group_lengths(self):
+        for entered, normalized in [
+            ('02-940-0001', '029400001'),
+            ('02 - 9400 - 0002', '0294000002'),
+            ('031-940-0003', '0319400003'),
+            ('031-9400-0004', '03194000004'),
+            ('011-9400-0005', '01194000005'),
+        ]:
+            with self.subTest(entered=entered):
+                response = self.post(self.body(phone_normalized=entered))
+                self.assertEqual(response.status_code, 201)
+                self.assertEqual(Customer.objects.get(pk=response.json()['customer_id']).phone_normalized, normalized)
+
     def test_initial_fields_callback_and_exact_replay_after_lost_response(self):
         body = self.body(customer_name=' 가상 신규 고객 ', call_result='INTERESTED', contract_status='CONTRACTED',
                          notes='가상 상담\r\n다음 줄', admin_notes='SYNTHETIC_PRIVATE', housing_status='무주택',
@@ -62,8 +75,8 @@ class CustomerCreateTests(Fixtures, TestCase):
         self.assertEqual(self.post(body).json()['error']['code'], 'IDEMPOTENCY_EXPIRED')
 
     def test_live_phone_duplicate_across_sites_rejected_but_trash_phone_allowed(self):
-        existing = Customer.objects.create(site=self.site, phone_normalized='01094000001')
-        body = self.body()
+        existing = Customer.objects.create(site=self.site, phone_normalized='029400001')
+        body = self.body(phone_normalized='02-940-0001')
         self.assertEqual(self.post(body).json()['error']['code'], 'DUPLICATE_PHONE')
         self.assertEqual(Customer.objects.count(), 1)
         existing.deleted_at = timezone.now();existing.deleted_by = self.admin;existing.save()
@@ -72,12 +85,15 @@ class CustomerCreateTests(Fixtures, TestCase):
 
     def test_invalid_fields_are_atomic_and_correctable(self):
         for values in [{}, {'phone_normalized': '---'}, {'phone_normalized': 1094000001},
+                       {'phone_normalized': '0-2940-0001'}, {'phone_normalized': '02-94-0001'},
+                       {'phone_normalized': '02-9400-001'}, {'phone_normalized': '031-94000-0001'},
+                       {'phone_normalized': '02940001'}, {'phone_normalized': '029400000001'},
                        {'customer_name': '가'*101}, {'notes': '가'*10001}, {'call_result': 'NOT_A_CHOICE'},
                        {'visit_at': '2026-11-31T00:00'}, {'callback_due_at': 'bad'},
                        {'current_assignment_id': str(uuid4())}, {'deleted_at': None}, {'site_id': str(self.site.pk)}]:
             body = self.body(**values)
             if not values:body['values'] = {}
-            with self.subTest(fields=list(values)):
+            with self.subTest(values=values if set(values) == {'phone_normalized'} else list(values)):
                 self.assertEqual(self.post(body).status_code, 422)
         self.assertFalse(Customer.objects.exists());self.assertFalse(Callback.objects.exists())
         self.assertFalse(IdempotencyRecord.objects.filter(operation='CUSTOMER_CREATE').exists())

@@ -39,6 +39,8 @@ class EmployeeDashboardBrowserTests(Fixtures, StaticLiveServerTestCase):
         self.seed();self.login(self.employee);page=self.page
         expect(page.locator('.quick-work')).to_have_count(0);expect(page.locator('.dashboard-detail')).to_have_count(0)
         expect(page.locator('#employee-consultation-value')).to_have_text('1 / 2명')
+        expect(page.locator('#employee-consultation-total')).to_have_text('1명')
+        expect(page.locator('[data-metric="new_today"]')).to_contain_text('오늘의 TM 전체 4명 · 이전 배정 2명 포함')
         expect(page.locator('#employee-callback-completed')).to_have_text('0건')
         expect(page.locator('[data-customer-category=contracted]')).to_have_text('1명')
         expect(page.locator('#employee-today-schedule tbody tr')).to_have_count(2)
