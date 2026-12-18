@@ -43,6 +43,8 @@ def process_one(actor, key, body_hash, request_id):
         if item['status'] in {'approved','excluded'}:return
         deletion=CustomerDeletionRequest.objects.filter(pk=request_id).values('status','customer__deleted_at').first()
         if deletion is None:item.update(status='excluded',reason='REQUEST_DELETED',message='요청이 삭제되었거나 존재하지 않습니다.')
+        elif deletion['status'] == CustomerDeletionRequest.Status.REJECTED:
+            item.update(status='excluded', reason='REQUEST_REJECTED', message='이미 반려된 삭제 요청입니다.')
         elif deletion['status']!='PENDING':
             item.update(status='excluded',reason='ALREADY_APPROVED' if deletion['status']=='APPROVED' else 'REQUEST_CLOSED',message='이미 승인된 요청입니다.' if deletion['status']=='APPROVED' else '이미 처리되거나 종료된 요청입니다.')
         else:

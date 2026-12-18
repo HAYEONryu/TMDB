@@ -95,6 +95,45 @@ class P7BrowserTests(Fixtures,StaticLiveServerTestCase):
         page.once('dialog',lambda dialog:dialog.accept());page.reload();expect(page.locator('#deletion-pending')).to_be_visible();page.locator('#deletion-retry').click();expect(page.locator('#deletion-pending')).not_to_be_visible();expect(self.row().get_by_role('button',name='요청완료',exact=True)).to_be_disabled();self.assertEqual(self.requests[0][1],self.requests[1][1]);self.assertEqual(self.db(lambda:CustomerDeletionRequest.objects.count()),1)
         second=self.context.new_page();self.open(second);expect(self.row(page=second).get_by_role('button',name='요청완료',exact=True)).to_be_disabled();second.close()
 
+    def test_admin_can_reject_and_employee_can_resubmit_after_refresh(self):
+        self.open()
+        self.submit_ui()
+        context, admin = self.admin_page()
+        button = admin.locator('#delete-request-rows').get_by_role('button', name='반려', exact=True)
+        button.click()
+        confirm_action(admin, False)
+        expect(admin.locator('#delete-request-count')).to_have_text('고객정보 삭제 요청 1건')
+
+        keys = []
+
+        def lose(route):
+            keys.append(route.request.post_data_json['idempotency_key'])
+            self.assertEqual(route.fetch().status, 200)
+            route.abort('failed')
+
+        admin.route('**/api/deletion-requests/*/reject', lose, times=1)
+        button.click()
+        confirm_action(admin)
+        expect(admin.locator('#approval-pending')).to_be_visible()
+        admin.reload()
+        expect(admin.locator('#approval-pending')).to_be_visible()
+        with admin.expect_request('**/api/deletion-requests/*/reject') as sent:
+            admin.locator('#approval-retry').click()
+        self.assertEqual(keys, [sent.value.post_data_json['idempotency_key']])
+        expect(admin.locator('#notification-message')).to_have_text('삭제 요청을 반려했습니다.')
+        expect(admin.locator('#delete-request-count')).to_have_text('고객정보 삭제 요청 0건')
+
+        self.page.locator('#reload-rows').click()
+        request_again = self.row().get_by_role('button', name='반려 · 재요청', exact=True)
+        expect(request_again).to_be_enabled()
+        self.assertNotIn('deletion-requested-row', self.row().get_attribute('class').split())
+        request_again.click()
+        confirm_action(self.page)
+        expect(self.row().get_by_role('button', name='요청완료', exact=True)).to_be_disabled()
+        self.assertEqual(self.db(lambda: list(CustomerDeletionRequest.objects.values_list('status', flat=True)
+                                              .order_by('requested_at'))), ['REJECTED', 'PENDING'])
+        context.close()
+
     def test_approval_global_list_lost_response_latest_notes_and_blocked_employee_queue(self):
         self.open();self.submit_ui();admin_context,admin=self.admin_page();expect(admin.locator('#delete-request-count')).to_have_text('고객정보 삭제 요청 1건');admin.locator('#default-site').select_option(str(self.second.pk));expect(admin.locator('#delete-request-rows')).to_contain_text(self.site.name)
         customer=self.db(lambda:Customer.objects.get(pk=self.rows[0].pk));self.db(lambda:update_row(self.employee,self.mutation(customer,'승인 직전 최신 가상 상담')))

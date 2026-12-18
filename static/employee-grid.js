@@ -172,8 +172,12 @@ function callbackCell(cell){
 }
 function deletionCell(cell){
   const row=queue.rows.get(cell.getRow().getData().id)||cell.getRow().getData();
-  const requested=!!row.pending_deletion_request_id||deletions?.isConfirmed(row),button=text('button',deletions?.busyId===row.id?'요청 중':requested?'요청완료':'삭제 요청');button.className='btn btn-sm btn-outline-danger';
-  button.disabled=!!requested||actionBlocked(row);button.title='관리자에게 삭제 승인을 요청합니다.';button.onclick=()=>{commitEditor();deletions.run(row.id);};return button;
+  const requested=!!row.pending_deletion_request_id||deletions?.isConfirmed(row);
+  const rejected=row.deletion_request_status==='REJECTED';
+  const button=text('button',deletions?.busyId===row.id?'요청 중':requested?'요청완료':rejected?'반려 · 재요청':'삭제 요청');button.className='btn btn-sm btn-outline-danger';
+  button.disabled=!!requested||actionBlocked(row);
+  button.title=rejected&&!requested?'관리자가 삭제 요청을 반려했습니다. 필요하면 다시 요청할 수 있습니다.':'관리자에게 삭제 승인을 요청합니다.';
+  button.onclick=()=>{commitEditor();deletions.run(row.id);};return button;
 }
 function notesCell(cell){
   const data = cell.getRow().getData();
@@ -255,7 +259,7 @@ function renderStatus(){
     const tm=row.getCell('last_tm_date');if(tm&&base&&tm.getValue()!==base.last_tm_date)tm.setValue(base.last_tm_date);
     const clear = tm?.getElement().querySelector('.tm-date-clear');
     if (clear) clear.disabled = cannotClearDate(base || data);
-    const actionState=JSON.stringify([base?.pending_deletion_request_id,callbacks?.busy,!!callbacks?.pending.value,deletions?.busy,deletions?.busyId,!!deletions?.pending.value,deletions?.isConfirmed(base||data),ai?.busy,queue.paused,entry?.state]);
+    const actionState=JSON.stringify([base?.pending_deletion_request_id,base?.deletion_request_status,callbacks?.busy,!!callbacks?.pending.value,deletions?.busy,deletions?.busyId,!!deletions?.pending.value,deletions?.isConfirmed(base||data),ai?.busy,queue.paused,entry?.state]);
     row.getCell('_deletion')?.setValue(actionState);
     const noteActions = row.getCell('notes')?.getElement().querySelector('.employee-note-content');
     if (noteActions) updateNoteActions(noteActions, base || data, entry);
@@ -287,7 +291,7 @@ async function load(append=false){
   try{
     const query=params();query.set('pagination','infinite');query.set('page_size',state.size);query.set('sort',state.sort);if(append&&nextCursor)query.set('cursor',nextCursor);
     const data=await request('/api/customers?'+query);if(generation!==loadGeneration)return;
-    queue.setRows(data.data);lastPage=data.last_page;
+    deletions?.reconcile(data.data);queue.setRows(data.data);lastPage=data.last_page;
     loadedBusinessDate=businessDate(data.as_of);serverClock={at:new Date(data.as_of).getTime(),received:Date.now()};
     if($('#tm-business-date'))$('#tm-business-date').textContent='기준일 '+loadedBusinessDate+' · 한국 시간';
     const offset = (data.page - 1) * data.page_size;

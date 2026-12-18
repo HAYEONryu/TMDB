@@ -5,13 +5,13 @@ import {api} from './api.js';
 import {PendingOperation} from './pending-operation.js';
 const $=selector=>document.querySelector(selector),root=$('#deletion-notifications'),userId=document.body.dataset.userId;
 const request=(url,body)=>api(url,body,'POST',{'X-TM-Actor':userId});
-const pending=new PendingOperation('deletion-approve',userId,/^\/api\/deletion-requests\/(?:[0-9a-f-]+\/approve|bulk-approve)$/,request);
+const pending=new PendingOperation('deletion-approve',userId,/^\/api\/deletion-requests\/(?:[0-9a-f-]+\/(?:approve|reject)|bulk-approve)$/,request);
 const text=(tag,value)=>{const el=document.createElement(tag);el.textContent=value;return el;};
 let busy=false,loading=false,stopped=false,queuedRefresh=false,timer,page=1,hasNext=false,items=[],selected=new Set();
 function status(){
   $('#approval-pending').hidden=!pending.value;$('#approval-retry').disabled=busy||stopped;$('#approval-discard').disabled=busy;
   const blocked=busy||!!pending.value||stopped;
-  root.querySelectorAll('.approve-request,.request-selection').forEach(control=>control.disabled=blocked||loading);
+  root.querySelectorAll('.approve-request,.reject-request,.request-selection').forEach(control=>control.disabled=blocked||loading);
   $('#approve-selected').disabled=blocked||loading||!selected.size;
   $('#delete-request-select-all').disabled=blocked||loading||!items.length;
   $('#delete-request-select-all').checked=!!items.length&&selected.size===items.length;
@@ -33,7 +33,14 @@ async function load(number=1){
       check.setAttribute('aria-label',item.site_name+' · '+(item.customer_name||'이름 미입력')+' 삭제 요청 선택');
       check.onchange=()=>{if(check.checked)selected.add(item.id);else selected.delete(item.id);status();};selection.append(check);row.append(selection);
       for(const value of [item.site_name,item.customer_name,item.phone.replace(/^(010)(\d{4})(\d{4})$/,'$1-$2-$3'),item.requested_by,new Intl.DateTimeFormat('ko-KR',{timeZone:'Asia/Seoul',dateStyle:'short',timeStyle:'short',hourCycle:'h23'}).format(new Date(item.requested_at))])row.append(text('td',value));
-      const cell=document.createElement('td'),button=text('button','승인');button.className='approve-request btn btn-sm btn-outline-danger';button.onclick=()=>approve(item);cell.append(button);row.append(cell);return row;
+      const cell=document.createElement('td'),actions=document.createElement('div');
+      actions.className='d-flex flex-wrap gap-2';
+      const approveButton=text('button','승인'),rejectButton=text('button','반려');
+      approveButton.type=rejectButton.type='button';
+      approveButton.className='approve-request btn btn-sm btn-outline-danger';
+      rejectButton.className='reject-request btn btn-sm btn-outline-secondary';
+      approveButton.onclick=()=>approve(item);rejectButton.onclick=()=>reject(item);
+      actions.append(approveButton,rejectButton);cell.append(actions);row.append(cell);return row;
     }));
     $('#delete-request-page').textContent='전체 현장 · '+page+'페이지';$('#notification-message').textContent='';
   }catch(error){
@@ -61,7 +68,7 @@ async function submit(value){
     const result=await pending.execute(value);
     if(result.items){showBulk(result);if(result.failed_count)pending.set(original);}
     selected.clear();await load(1);announceAdminUpdate();
-    $('#notification-message').textContent=result.items?'승인 '+result.approved_count+'건 · 제외 '+result.excluded_count+'건'+(result.failed_count?' · 실패 '+result.failed_count+'건':''):'삭제 요청 승인을 확인했습니다.';
+    $('#notification-message').textContent=result.items?'승인 '+result.approved_count+'건 · 제외 '+result.excluded_count+'건'+(result.failed_count?' · 실패 '+result.failed_count+'건':''):result.status==='REJECTED'?'삭제 요청을 반려했습니다.':'삭제 요청 승인을 확인했습니다.';
   }catch(error){await load(page);$('#notification-message').textContent=error.message;}
   finally{busy=false;status();schedule();}
 }
@@ -69,6 +76,14 @@ async function approve(item){
   if(busy||stopped||pending.value)return;
   if(!await confirmAction(item.site_name+' · '+item.customer_name+' 고객의 삭제 요청을 승인합니다. 현재 배정은 종료되고 고객정보와 상담·재콜 이력은 휴지통에 보관됩니다.',{title:'삭제 요청 승인',confirmText:'승인하고 휴지통으로 이동',danger:true}))return;
   await submit({endpoint:'/api/deletion-requests/'+item.id+'/approve',body:{idempotency_key:newRequestId()}});
+}
+async function reject(item){
+  if(busy||stopped||pending.value)return;
+  const confirmed=await confirmAction(
+    item.site_name+' · '+(item.customer_name||'이름 미입력')+' 고객의 삭제 요청을 반려합니다. 직원은 고객 정보를 계속 사용할 수 있습니다.',
+    {title:'삭제 요청 반려',confirmText:'반려'},
+  );
+  if(confirmed)await submit({endpoint:'/api/deletion-requests/'+item.id+'/reject',body:{idempotency_key:newRequestId()}});
 }
 $('#delete-request-select-all').onchange=event=>{
   selected=event.target.checked?new Set(items.map(item=>item.id)):new Set();
@@ -84,7 +99,7 @@ $('#approve-selected').onclick=async()=>{
 };
 $('#approval-retry').onclick=()=>submit();
 $('#approval-discard').onclick=async()=>{
-  if(await confirmAction('삭제 승인 확인 알림을 닫습니다. 이미 처리된 승인과 휴지통 고객은 유지됩니다. 실패한 요청은 남아 있으므로 목록을 확인하세요.',{title:'확인 알림 닫기',confirmText:'알림 닫기'})){
+  if(await confirmAction('확인 알림을 닫고 삭제 요청 목록을 다시 조회합니다.',{title:'확인 알림 닫기',confirmText:'알림 닫기'})){
     pending.clear();status();load(page);
   }
 };

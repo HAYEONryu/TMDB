@@ -78,6 +78,7 @@ class CustomerDeletionRequest(TimestampedModel):
     class Status(models.TextChoices):
         PENDING = "PENDING", "요청완료"
         APPROVED = "APPROVED", "승인"
+        REJECTED = "REJECTED", "반려"
         CLOSED = "CLOSED", "종료"
 
     customer = models.ForeignKey(Customer, on_delete=models.CASCADE, related_name="deletion_requests")
@@ -87,6 +88,7 @@ class CustomerDeletionRequest(TimestampedModel):
     status = models.CharField(max_length=8, choices=Status.choices, default=Status.PENDING)
     approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="approved_deletion_requests")
     approved_at = models.DateTimeField(null=True, blank=True)
+    rejected_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, related_name="rejected_deletion_requests")
     closed_at = models.DateTimeField(null=True, blank=True)
     close_reason = models.CharField(max_length=32, blank=True, default="")
     deletion_note = models.TextField(blank=True, default="")
@@ -95,9 +97,10 @@ class CustomerDeletionRequest(TimestampedModel):
         constraints = [
             models.UniqueConstraint(fields=["customer"], condition=Q(status="PENDING"), name="deletion_one_pending"),
             models.CheckConstraint(condition=(
-                Q(status="PENDING", approved_by__isnull=True, approved_at__isnull=True, closed_at__isnull=True, close_reason="", deletion_note="")
-                | (Q(status="APPROVED", approved_by__isnull=False, approved_at__isnull=False, closed_at__isnull=True, close_reason="") & ~Q(deletion_note=""))
-                | Q(status="CLOSED", approved_by__isnull=True, approved_at__isnull=True, closed_at__isnull=False, close_reason="ALREADY_DELETED", deletion_note="")
+                Q(status="PENDING", approved_by__isnull=True, approved_at__isnull=True, rejected_by__isnull=True, closed_at__isnull=True, close_reason="", deletion_note="")
+                | (Q(status="APPROVED", approved_by__isnull=False, approved_at__isnull=False, rejected_by__isnull=True, closed_at__isnull=True, close_reason="") & ~Q(deletion_note=""))
+                | Q(status="REJECTED", approved_by__isnull=True, approved_at__isnull=True, rejected_by__isnull=False, closed_at__isnull=False, close_reason="", deletion_note="")
+                | Q(status="CLOSED", approved_by__isnull=True, approved_at__isnull=True, rejected_by__isnull=True, closed_at__isnull=False, close_reason="ALREADY_DELETED", deletion_note="")
             ), name="deletion_state_consistent"),
         ]
         indexes = [models.Index(fields=["status", "requested_at", "id"], name="deletion_pending_list_idx")]

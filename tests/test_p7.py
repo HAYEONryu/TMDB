@@ -19,7 +19,7 @@ from apps.common.transactions import business_write
 from apps.consultations.models import ConsultationRevision
 from apps.customers.models import Customer,CustomerDeletionRequest,CustomerChangeEvent
 from apps.customers.services import update_row,trash_operation
-from apps.customers.deletions import submit,approve,hard_delete_customer,hard_delete_site,confirm_site
+from apps.customers.deletions import submit,approve,reject,hard_delete_customer,hard_delete_site,confirm_site
 from apps.imports.models import ImportBatch,ImportCandidate,ImportRowResult
 from apps.imports.services import commit_upload
 from apps.operations.models import MutationReceipt,IdempotencyRecord,OperationEvent,ScheduledJobRun
@@ -86,6 +86,51 @@ class P7Tests(Fixtures,TransactionTestCase):
         rid=self.request()['request_id'];self.trash();request=CustomerDeletionRequest.objects.get(pk=rid);self.assertEqual((request.status,request.close_reason),('CLOSED','ALREADY_DELETED'))
         with self.assertRaises(AccessError) as error:self.approve(rid)
         self.assertEqual(error.exception.code,'DELETION_REQUEST_CLOSED');self.customer.refresh_from_db();self.assertEqual(self.customer.notes,'')
+
+    def test_admin_rejection_keeps_customer_work_and_allows_a_new_request(self):
+        Customer.objects.filter(pk=self.customer.pk).update(notes='기존 가상 상담')
+        callback = Callback.objects.create(customer=self.customer, due_at=timezone.now(),
+                                           created_by=self.employee, updated_by=self.employee)
+        request_id = self.request()['request_id']
+        endpoint = f'/api/deletion-requests/{request_id}'
+        body = {'idempotency_key': str(uuid4())}
+        admin = login(self.admin)
+        employee = login(self.employee)
+        self.assertEqual(employee.post(endpoint+'/reject', body, content_type='application/json').status_code, 403)
+        response = admin.post(endpoint+'/reject', body, content_type='application/json')
+        self.assertEqual(response.status_code, 200)
+        rejected = response.json()
+        self.assertEqual((rejected['status'], rejected['rejected_by']), ('REJECTED', str(self.admin.pk)))
+        self.assertEqual(admin.post(endpoint+'/reject', body, content_type='application/json').json(), rejected)
+        request = CustomerDeletionRequest.objects.get(pk=request_id)
+        self.assertEqual((request.rejected_by_id, request.closed_at.isoformat()),
+                         (self.admin.pk, rejected['rejected_at']))
+        self.assertEqual(admin.get('/api/deletion-requests').json()['total'], 0)
+        self.customer.refresh_from_db()
+        self.assignment.refresh_from_db()
+        callback.refresh_from_db()
+        self.assertEqual((self.customer.current_assignment_id, self.customer.version, self.customer.notes),
+                         (self.assignment.pk, 1, '기존 가상 상담'))
+        self.assertIsNone(self.customer.deleted_at)
+        self.assertIsNone(self.assignment.ended_at)
+        self.assertEqual(callback.status, 'PENDING')
+        self.assertFalse(ConsultationRevision.objects.exists())
+        self.assertEqual(OperationEvent.objects.filter(operation='DELETION_REJECT').count(), 1)
+
+        def listed_status():
+            data = employee.get('/api/customers', {'view': 'mine', 'site_id': self.site.pk}).json()
+            return data['data'][0]['deletion_request_status']
+
+        self.assertEqual(listed_status(), 'REJECTED')
+        self.assertNotEqual(self.request()['request_id'], request_id)
+        self.assertEqual(listed_status(), 'PENDING')
+        response = admin.post(endpoint+'/approve', {'idempotency_key': str(uuid4())}, content_type='application/json')
+        self.assertEqual((response.status_code, response.json()['error']['code']), (409, 'DELETION_REQUEST_REJECTED'))
+        response = admin.post('/api/deletion-requests/bulk-approve',
+                              {'request_ids': [request_id], 'idempotency_key': str(uuid4())},
+                              content_type='application/json')
+        self.assertEqual(response.json()['items'][0]['reason'], 'REQUEST_REJECTED')
+        self.assertFalse(Customer.objects.filter(pk=self.customer.pk, deleted_at__isnull=False).exists())
 
     def test_approval_failure_rolls_back_all_domain_changes(self):
         rid=self.request()['request_id']
@@ -245,6 +290,31 @@ class P7Tests(Fixtures,TransactionTestCase):
             try:return second()
             finally:close_old_connections()
         with ThreadPoolExecutor(max_workers=2) as pool:one=pool.submit(a);self.assertTrue(held.wait(10));two=pool.submit(b);release.set();return one.result(timeout=15),two.result(timeout=15)
+
+    def test_approval_and_rejection_respect_the_first_completed_decision(self):
+        request_id = self.request()['request_id']
+        other_admin = user('01000000004', role='ADMIN', initial=False)
+
+        def rejection():
+            return reject(self.admin, request_id, {'idempotency_key': str(uuid4())})
+
+        def approval():
+            return self.approve(request_id, other_admin)
+
+        def conflict_code(action):
+            try:
+                action()
+            except AccessError as error:
+                return error.code
+            return None
+
+        first, late = self.ordered(rejection, lambda: conflict_code(approval))
+        self.assertEqual((first[0]['status'], late), ('REJECTED', 'DELETION_REQUEST_REJECTED'))
+        request_id = self.request()['request_id']
+        first, late = self.ordered(approval, lambda: conflict_code(rejection))
+        self.assertEqual((first[0]['status'], late), ('APPROVED', 'DELETION_REQUEST_APPROVED'))
+        self.assertEqual(OperationEvent.objects.filter(operation='DELETION_REJECT').count(), 1)
+        self.assertEqual(OperationEvent.objects.filter(operation='DELETION_APPROVE').count(), 1)
 
     def test_save_before_approval_uses_latest_note_and_approval_before_save_rejects(self):
         rid=self.request()['request_id'];late_body=self.mutation(self.customer,'거부');self.ordered(lambda:update_row(self.employee,self.mutation(self.customer,'최신 가상 상담')),lambda:self.approve(rid));self.customer.refresh_from_db();self.assertTrue(self.customer.notes.startswith('최신 가상 상담\n'))

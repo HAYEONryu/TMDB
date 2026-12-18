@@ -2,7 +2,7 @@ from datetime import date, datetime, time, timedelta
 import json
 import re
 from zoneinfo import ZoneInfo
-from django.db.models import Count, F, OuterRef, Q, Subquery, Value, CharField,Case,When,IntegerField
+from django.db.models import Count, Exists, F, OuterRef, Q, Subquery, Value, CharField,Case,When,IntegerField
 from django.db.models.functions import Coalesce
 from django.db.models.functions import TruncDate
 from django.utils import timezone
@@ -41,13 +41,18 @@ def error(message="검색·필터 조건을 확인해 주세요."):
 def enriched(query):
     callback = Callback.objects.filter(customer_id=OuterRef("pk"), status="PENDING")
     deletion = CustomerDeletionRequest.objects.filter(customer_id=OuterRef("pk"), status="PENDING")
+    rejected = CustomerDeletionRequest.objects.filter(
+        customer_id=OuterRef("pk"), requested_assignment_id=OuterRef("current_assignment_id"),
+        status=CustomerDeletionRequest.Status.REJECTED,
+    )
     return query.select_related("site", "current_assignment").annotate(
         assignee_name=Coalesce("current_assignment__employee__name", Value(""), output_field=CharField()),
         assigned_at=F("current_assignment__assigned_at"),
         callback_due_at=Subquery(callback.values("due_at")[:1]),
         callback_id=Subquery(callback.values("pk")[:1]),
         callback_version=Subquery(callback.values("version")[:1]),
-        pending_deletion_request_id=Subquery(deletion.values("pk")[:1]))
+        pending_deletion_request_id=Subquery(deletion.values("pk")[:1]),
+        deletion_request_rejected=Exists(rejected))
 
 
 def scoped(actor, params, now=None):
@@ -185,6 +190,11 @@ def iso(value):
 
 
 def serialize(customer, *, admin=False):
+    deletion_status = None
+    if customer.pending_deletion_request_id:
+        deletion_status = CustomerDeletionRequest.Status.PENDING
+    elif customer.deletion_request_rejected:
+        deletion_status = CustomerDeletionRequest.Status.REJECTED
     return {**({"admin_notes": customer.admin_notes} if admin else {}),
             **({"tm_status": customer.tm_status} if hasattr(customer, "tm_status") else {}),
             **({'last_tm_date':customer.last_tm_at.astimezone(KST).date().isoformat() if customer.last_tm_at else None} if hasattr(customer,'last_tm_at') else {}),
@@ -197,7 +207,7 @@ def serialize(customer, *, admin=False):
             "callback_due_at": iso(customer.callback_due_at), "callback_id": str(customer.callback_id) if customer.callback_id else None,
             "callback_version": customer.callback_version, "version": customer.version, "deleted_at": iso(customer.deleted_at),
             "pending_deletion_request_id": str(customer.pending_deletion_request_id) if customer.pending_deletion_request_id else None,
-            "deletion_request_status": "PENDING" if customer.pending_deletion_request_id else None}
+            "deletion_request_status": deletion_status}
 
 
 def integer(params, name, default):

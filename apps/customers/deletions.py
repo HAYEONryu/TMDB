@@ -72,6 +72,8 @@ def approve(actor,request_id,body):
         deletion=CustomerDeletionRequest.objects.select_for_update().get(pk=request_id)
         cached=replay(actor,'DELETION_APPROVE',key,body_hash)
         if cached:return cached
+        if deletion.status == CustomerDeletionRequest.Status.REJECTED:
+            raise AccessError('DELETION_REQUEST_REJECTED', '이미 반려된 삭제 요청입니다.', 409)
         if deletion.status=='CLOSED':raise AccessError('DELETION_REQUEST_CLOSED','이미 일반 삭제로 처리된 요청입니다.',409)
         now=timezone.now()
         if deletion.status=='PENDING':
@@ -92,6 +94,40 @@ def approve(actor,request_id,body):
                 changed_fields=['notes'],before_values=audit_snapshot(before, {'notes'}),after_values=audit_snapshot(snapshot(customer,callback), {'notes'}),notes=customer.notes,source=ConsultationRevision.Source.SYSTEM_DELETE_NOTE)
             OperationEvent.objects.create(actor=actor,operation='DELETION_APPROVE',occurred_at=now,affected_count=1)
         return remember(actor,'DELETION_APPROVE',key,body_hash,result_for(deletion),target_ids=[customer.pk,customer.site_id])
+
+
+@retry_transient_write
+def reject(actor, request_id, body):
+    if set(body) != {'idempotency_key'}:
+        invalid()
+    key = identifier(body['idempotency_key'])
+    body_hash = fingerprint({'request_id': str(request_id), **body})
+    status = CustomerDeletionRequest.Status
+    operation = 'DELETION_REJECT'
+    with business_write():
+        actor = locked_actor(actor, admin=True)
+        cached = replay(actor, operation, key, body_hash)
+        if cached:
+            return cached
+        deletion = (CustomerDeletionRequest.objects.select_for_update(of=('self',))
+                    .select_related('customer').filter(pk=request_id).first())
+        if not deletion or deletion.status == status.CLOSED:
+            raise AccessError('DELETION_REQUEST_CLOSED', '이미 종료되었거나 존재하지 않는 삭제 요청입니다.', 409)
+        if deletion.status == status.APPROVED:
+            raise AccessError('DELETION_REQUEST_APPROVED', '이미 승인된 삭제 요청입니다.', 409)
+        if deletion.status == status.PENDING:
+            if deletion.customer.deleted_at:
+                raise AccessError('DELETION_REQUEST_CLOSED', '이미 삭제된 고객의 요청입니다.', 409)
+            deletion.status = status.REJECTED
+            deletion.rejected_by = actor
+            deletion.closed_at = timezone.now()
+            deletion.save(update_fields=['status', 'rejected_by', 'closed_at', 'updated_at'])
+            OperationEvent.objects.create(actor=actor, operation=operation, occurred_at=deletion.closed_at,
+                                          affected_count=1)
+        result = {**result_for(deletion), 'rejected_at': deletion.closed_at.isoformat(),
+                  'rejected_by': str(deletion.rejected_by_id)}
+        return remember(actor, operation, key, body_hash, result,
+                        target_ids=[deletion.customer_id, deletion.customer.site_id])
 
 
 def notifications(params):
